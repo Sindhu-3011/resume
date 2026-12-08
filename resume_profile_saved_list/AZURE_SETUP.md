@@ -156,11 +156,51 @@ mailbox like HR's. It just needs to:
 Nothing needs to be installed in this mailbox — it's just used as the
 "from" identity when creating meetings.
 
+While you're there, also copy this mailbox's **Object ID** (in Microsoft
+Entra ID: **Users** → click this user → it's on their profile page, a value
+that looks like `b9e0a971-ce54-476a-baac-c095be896020`). This is different
+from anything copied in Step 4 — those were IDs for the *app*; this is the
+ID for the *mailbox/user*. You'll need both.
+
 ---
 
-## Step 8 — Hand over the 4 values
+## Step 7.5 — Grant a Teams "Application Access Policy" (easy to miss)
 
-By now you should have these 4 things written down:
+This is a separate control from everything in Step 6 — the Azure Portal's
+"API permissions" screen cannot grant it, and skipping it is the single
+most common reason this integration fails with an error like *"No
+application access policy found for this app on the user"* even though
+every API permission shows a green checkmark.
+
+It requires **Microsoft Teams PowerShell** (a different tool from the Azure
+Portal), run by someone with Teams admin rights (usually the same person
+who did Steps 1–6):
+
+1. Open PowerShell and install the module (one-time): \
+   `Install-Module -Name MicrosoftTeams -Force`
+2. Connect: \
+   `Connect-MicrosoftTeams`
+3. Create a policy naming this app (use the **Application (client) ID**
+   from Step 4):
+   ```powershell
+   New-CsApplicationAccessPolicy -Identity TalentEdgeAIPolicy `
+     -AppIds "<Application (client) ID from Step 4>" `
+     -Description "Allow TalentEdge AI to create Teams meetings"
+   ```
+4. Grant that policy to the organizer mailbox from Step 7 (by UPN or email):
+   ```powershell
+   Grant-CsApplicationAccessPolicy -PolicyName TalentEdgeAIPolicy `
+     -Identity "interviews@yourcompany.com"
+   ```
+5. This can take anywhere from a couple of minutes up to a few hours to
+   take effect tenant-wide — if Step 9 still fails right after doing this,
+   wait a bit and try again before assuming something else is wrong.
+
+---
+
+## Step 8 — Hand over the 5 values
+
+By now you should have these 5 things written down:
 
 | # | What it is | Where you got it |
 |---|---|---|
@@ -168,6 +208,7 @@ By now you should have these 4 things written down:
 | 2 | Application (client) ID | Step 4 |
 | 3 | Client secret **value** | Step 5 |
 | 4 | Organizer mailbox email | Step 7 |
+| 5 | Organizer mailbox **Object ID** | Step 7 |
 
 Add them to your `.env` file (the same file your database/email settings
 already live in), using these exact names:
@@ -177,6 +218,7 @@ AZURE_TENANT_ID=<value #1>
 AZURE_CLIENT_ID=<value #2>
 AZURE_CLIENT_SECRET=<value #3>
 TEAMS_ORGANIZER_UPN=<value #4, e.g. interviews@yourcompany.com>
+TEAMS_ORGANIZER_OBJECT_ID=<value #5>
 ```
 
 Then **restart the app** so it picks up the new values.
@@ -200,8 +242,10 @@ values — nothing else from the Azure Portal is needed.)
 5. **If it shows "Failed" instead:** the most common causes are —
    - The green checkmarks from Step 6 never appeared (admin consent wasn't
      actually granted).
+   - Step 7.5 (the Teams Application Access Policy) was skipped, or hasn't
+     finished propagating yet.
    - The organizer mailbox from Step 7 doesn't exist or has no license.
-   - One of the 4 values in Step 8 has a typo or extra space.
+   - One of the 5 values in Step 8 has a typo or extra space.
 
 ---
 
@@ -212,3 +256,56 @@ Before it expires, repeat Step 5 to create a new one, update
 `AZURE_CLIENT_SECRET` in your `.env` file with the new value, and restart
 the app. Once that's confirmed working, you can delete the old secret from
 the **"Certificates & secrets"** page.
+
+---
+
+## Optional: "Sign in with Microsoft" (SSO)
+
+This lets staff log into the app with their existing Vaisesika Microsoft
+account instead of (or alongside) a separate username/password. It reuses
+the **same app registration** from Steps 1–5 above — no new app needed —
+but needs two more things added to it, since logging a *person* in is a
+different kind of permission than the app creating meetings on its own.
+
+**Only someone who already has access to that same app registration
+(the one from Steps 1–5) needs to do this** — if that was you, continue
+below.
+
+1. In the Azure Portal, go back to **"App registrations"** and open the
+   same app you used for Steps 1–7 (search its name or the Client ID you
+   already have).
+2. Click **"Authentication"** in the left-side menu.
+3. Click **"Add a platform"** → choose **"Web"**.
+4. Under **"Redirect URIs"**, enter the app's sign-in callback address —
+   for example `https://your-talentedge-domain.com/auth/microsoft/callback`
+   (ask whoever runs the app what its real web address is; for a purely
+   local/test setup this would be `http://127.0.0.1:5001/auth/microsoft/callback`).
+5. Click **"Configure"**, then **"Save"** at the top.
+6. Click **"API permissions"** in the left-side menu (same page as Step 6
+   earlier).
+7. Click **"Add a permission"** → **"Microsoft Graph"** → **"Delegated
+   permissions"** (not "Application permissions" this time).
+8. Check the boxes for: **`openid`**, **`profile`**, **`email`**, and
+   **`User.Read`**. Click **"Add permissions"**.
+9. Click the **"Grant admin consent for [your organization]"** button
+   (same one from Step 6) again, and confirm **Yes**. All the new
+   permissions should show a green checkmark.
+
+**Then give the app this one additional value**, alongside the 5 from
+Step 8 earlier:
+
+```
+AZURE_SSO_REDIRECT_URI=<the exact URL you entered in step 4 above>
+```
+
+Restart the app. A **"Sign in with Microsoft"** button will now appear on
+the login page automatically — the regular username/password login keeps
+working too, side by side.
+
+**Important:** signing in with Microsoft only works for people who
+**already have an account** set up in this app's User Management screen,
+and whose email there **exactly matches their real Vaisesika Microsoft
+email**. It's a different way of proving who you are, not a way to let
+new people in — someone with a personal Gmail/Outlook.com address on file
+instead of their work email won't be able to use this button until that's
+corrected.

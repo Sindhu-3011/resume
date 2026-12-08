@@ -118,6 +118,28 @@ AZURE_CLIENT_SECRET = os.environ.get("AZURE_CLIENT_SECRET", "")
 # real, licensed mailbox in the tenant; Graph creates the meeting/event as
 # this user, not as whichever recruiter clicked "Schedule Interview".
 TEAMS_ORGANIZER_UPN = os.environ.get("TEAMS_ORGANIZER_UPN", "")
+# Some tenants' Graph deployment rejects a UPN in the onlineMeetings/events
+# "/users/{id}" path under app-only (client-credentials) auth with
+# "InvalidArgument: The userId in request URL is not a valid GUID" — in that
+# case, set this to the organizer mailbox's Entra ID "Object ID" (Entra ID >
+# Users > that user > Object ID) and it's used instead of the UPN below.
+TEAMS_ORGANIZER_OBJECT_ID = os.environ.get("TEAMS_ORGANIZER_OBJECT_ID", "")
+_TEAMS_ORGANIZER_ID = TEAMS_ORGANIZER_OBJECT_ID or TEAMS_ORGANIZER_UPN
+
+# Microsoft SSO ("Sign in with Microsoft") — reuses the same Azure app
+# registration as the Teams integration above, but needs its own delegated
+# (user sign-in) permissions and a redirect URI added in Azure Portal >
+# App registrations > this app > Authentication/API permissions, separate
+# from the app-only Graph permissions the Teams calls use. Until this and
+# AZURE_TENANT_ID/CLIENT_ID/CLIENT_SECRET above are set, the "Sign in with
+# Microsoft" button is hidden and only username/password login works.
+AZURE_SSO_REDIRECT_URI = os.environ.get("AZURE_SSO_REDIRECT_URI", "")
+
+# Recruiters enter the interview time (schedInv's "Time" field) in India
+# Standard Time — the only timezone this app's users are in — so it's
+# converted to UTC by this fixed offset before being sent to Microsoft Graph,
+# which only accepts UTC/ISO8601 for onlineMeetings start/end times.
+INTERVIEW_TIME_ZONE_OFFSET = timedelta(hours=5, minutes=30)
 
 # External resume ingestion API (/api/ingest-resume) — lets another system
 # (a client's ATS, a careers-page backend) push a resume file directly into
@@ -861,6 +883,196 @@ def _ocr_contact_strip(path):
         return "\n".join(t for (_, t, c) in results if c > 0.2)
     except Exception as e:
         logger.debug(f"OCR contact strip failed: {e}")
+        return ""
+
+
+def _ocr_boxes_to_text(boxes, page_width):
+    """Reconstruct reading order from a page's OCR boxes.
+
+    Each box from EasyOCR already corresponds to roughly one rendered text
+    line (confirmed live: a sentence like "to support engineers and end
+    users." comes back as a single box, not shredded into words), so the
+    only real ordering problem is ACROSS columns, not within one.
+
+    Groups boxes into ROWS by y-proximity first (mirroring how the real
+    text-layer path groups words into lines), then looks at each row on its
+    own: a row whose boxes split into two x-separated clusters straddling
+    the page's midline is a genuine two-column row (Education paired with
+    Experience at the same height) and gets split into a left-stream /
+    right-stream entry; a row with only ONE cluster — regardless of where on
+    the page it happens to sit — is a standalone single-column line (the
+    header, a summary paragraph's word-wrapped continuation, a short
+    sidebar line with no counterpart at that height) and is never forced
+    into a column bucket by its raw x-position alone. That per-box-width
+    heuristic was tried first and reliably misclassified short, word-wrapped
+    summary lines as column content, scattering the Summary section across
+    both columns and gutting it down to a single surviving sentence
+    (confirmed live). Classifying by whether a ROW genuinely pairs two
+    clusters avoids that: a lone short line is still a lone short line
+    regardless of its width.
+
+    Output order: any single-cluster rows before the first two-column row
+    (name/contact header, summary) in natural order, then the WHOLE left
+    stream (top-to-bottom), then the WHOLE right stream — the same safe
+    "sidebar" fallback `_pymupdf_page_text` uses for text-layer PDFs —
+    then any single-cluster rows after the last two-column row.
+    """
+    if not boxes:
+        return ""
+    boxes_sorted = sorted(boxes, key=lambda b: b["y0"])
+    heights = sorted(b["y1"] - b["y0"] for b in boxes_sorted)
+    median_h = heights[len(heights) // 2] or 20
+    row_tol = median_h * 0.6
+
+    rows, cur_row, cur_y = [], [boxes_sorted[0]], boxes_sorted[0]["y0"]
+    for b in boxes_sorted[1:]:
+        if b["y0"] - cur_y <= row_tol:
+            cur_row.append(b)
+        else:
+            rows.append(cur_row)
+            cur_row = [b]
+        cur_y = b["y0"]
+    rows.append(cur_row)
+
+    mid = page_width / 2
+    col_gap = page_width * 0.06
+
+    def _clusters(row):
+        row = sorted(row, key=lambda b: b["x0"])
+        groups = [[row[0]]]
+        for b in row[1:]:
+            if b["x0"] - groups[-1][-1]["x1"] > col_gap:
+                groups.append([b])
+            else:
+                groups[-1].append(b)
+        return groups
+
+    row_info = []  # (y0, clusters, is_two_col)
+    two_col_rows = 0
+    for row in rows:
+        clusters = _clusters(row)
+        y0 = min(b["y0"] for b in row)
+        is_two_col = False
+        if len(clusters) >= 2:
+            left_x1 = max(b["x1"] for b in clusters[0])
+            right_x0 = min(b["x0"] for b in clusters[-1])
+            if left_x1 < mid < right_x0 + col_gap:
+                is_two_col = True
+                two_col_rows += 1
+        row_info.append((y0, clusters, is_two_col))
+
+    if two_col_rows < 3:
+        ordered = sorted(boxes, key=lambda b: (round(b["y0"] / max(median_h, 1)), b["x0"]))
+        return "\n".join(b["text"] for b in ordered)
+
+    # A single coincidental pairing (e.g. a header's name and phone number
+    # happening to sit on the same visual line — confirmed live: "PRAKASH V"
+    # next to "+91 8825950096" — gets flagged as a two-column row exactly
+    # like a real one) can sit far ABOVE the real column zone and poison
+    # first_col_y, which then misclassifies the entire header+summary area
+    # as "inside" the column zone instead of "pre" — scattering it across
+    # both columns. Only trust two-column rows that belong to a sustained
+    # RUN of them (gaps of at most MAX_ROW_GAP rows tolerate the occasional
+    # single-cluster line inside a real column zone, e.g. a line on one side
+    # with no counterpart at that exact height) — an isolated one-off is
+    # downgraded back to an ordinary single-cluster row.
+    MAX_ROW_GAP = 3
+    two_col_idxs = [i for i, (_, _, is_two_col) in enumerate(row_info) if is_two_col]
+    runs, cur_run = [], [two_col_idxs[0]]
+    for idx in two_col_idxs[1:]:
+        if idx - cur_run[-1] <= MAX_ROW_GAP:
+            cur_run.append(idx)
+        else:
+            runs.append(cur_run)
+            cur_run = [idx]
+    runs.append(cur_run)
+    best_run = max(runs, key=len)
+
+    if len(best_run) < 3:
+        ordered = sorted(boxes, key=lambda b: (round(b["y0"] / max(median_h, 1)), b["x0"]))
+        return "\n".join(b["text"] for b in ordered)
+
+    best_run_set = set(best_run)
+    for i, (y0, clusters, is_two_col) in enumerate(row_info):
+        if is_two_col and i not in best_run_set:
+            row_info[i] = (y0, [[b for c in clusters for b in c]], False)
+
+    col_ys = [row_info[i][0] for i in best_run]
+    first_col_y, last_col_y = min(col_ys), max(col_ys)
+
+    pre, left_stream, right_stream, post = [], [], [], []
+    for y0, clusters, is_two_col in row_info:
+        if is_two_col:
+            left_stream.append((y0, " ".join(b["text"] for b in clusters[0])))
+            right_stream.append((y0, " ".join(b["text"] for c in clusters[1:] for b in c)))
+            continue
+        text = " ".join(b["text"] for c in clusters for b in c)
+        if y0 < first_col_y:
+            pre.append((y0, text))
+        elif y0 > last_col_y:
+            post.append((y0, text))
+        else:
+            cx = sum((b["x0"] + b["x1"]) / 2 for c in clusters for b in c) / sum(len(c) for c in clusters)
+            (left_stream if cx < mid else right_stream).append((y0, text))
+
+    def _flat(stream):
+        return [t for _, t in sorted(stream, key=lambda r: r[0]) if t.strip()]
+
+    parts = _flat(pre) + _flat(left_stream) + _flat(right_stream) + _flat(post)
+    return "\n".join(parts)
+
+
+_OCR_PHONE_ONLY_RE = re.compile(r'^\+?[\d\s\-]{7,20}$')
+_OCR_EMAIL_ONLY_RE = re.compile(r'^[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}$')
+
+
+def _ocr_full_pdf_text(path, max_pages=5):
+    """Full-page OCR fallback for PDFs with no text layer at all (a scanned
+    resume, or one exported as a flattened image). Renders each page to a
+    bitmap, reads it with EasyOCR, and reconstructs reading order
+    column-aware via `_ocr_boxes_to_text` (a naive top-to-bottom sort
+    scrambles a 2-column sidebar resume's sections into each other).
+
+    Only used when pymupdf/pdfplumber/PyPDF2 all find zero text — a normal
+    text-layer PDF never pays this cost.
+    """
+    if not HAS_OCR or not HAS_PYMUPDF:
+        return ""
+    try:
+        import pymupdf as fitz
+        import numpy as np
+        doc = fitz.open(str(path))
+        reader = _get_ocr_reader()
+        mat = fitz.Matrix(200 / 72, 200 / 72)  # 200 DPI — enough for body text
+        pages_text = []
+        for page in doc[:max_pages]:
+            pix = page.get_pixmap(matrix=mat)
+            img = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
+            results = reader.readtext(img)
+            boxes = []
+            seen_contact = set()
+            for (box, txt, conf) in results:
+                if conf <= 0.2 or not txt.strip():
+                    continue
+                t = txt.strip()
+                # A resume's header icons (phone/email) are sometimes picked up
+                # a second time elsewhere on the same page by EasyOCR — keep
+                # only the first occurrence of each so it doesn't tack a stray
+                # duplicate line onto whatever column it happens to land in.
+                if _OCR_PHONE_ONLY_RE.match(t) or _OCR_EMAIL_ONLY_RE.match(t):
+                    key = re.sub(r"\D", "", t) if _OCR_PHONE_ONLY_RE.match(t) else t.lower()
+                    if key in seen_contact:
+                        continue
+                    seen_contact.add(key)
+                xs = [p[0] for p in box]
+                ys = [p[1] for p in box]
+                boxes.append({"x0": min(xs), "x1": max(xs), "y0": min(ys), "y1": max(ys), "text": txt})
+            if boxes:
+                pages_text.append(_ocr_boxes_to_text(boxes, pix.width))
+        doc.close()
+        return "\n".join(pages_text)
+    except Exception as e:
+        logger.debug(f"_ocr_full_pdf_text failed: {e}")
         return ""
 
 
@@ -1965,9 +2177,12 @@ def _fix_wrapped_email(text):
 def extract_text_from_pdf(path):
     """Extract text from PDF.
 
-    Order: pymupdf (fastest) → pdfplumber → PyPDF2.
-    If email or phone are still missing after text extraction, a targeted OCR
-    pass runs on the top 25 % of page 1 only (icon-header contact bars).
+    Order: pymupdf (fastest) → pdfplumber → PyPDF2 → full-page OCR (last
+    resort, only when the first three all find zero text — i.e. the PDF has
+    no text layer at all, such as a scanned or photographed resume).
+    If email or phone are still missing after text extraction, a separate
+    targeted OCR pass also runs on the top 25 % of page 1 (icon-header
+    contact bars).
     """
     try:
         logger.info(f"Extracting text from PDF: {path}")
@@ -2007,6 +2222,19 @@ def extract_text_from_pdf(path):
                 logger.info(f"PyPDF2 extracted {len(reader.pages)} pages")
             except Exception as e:
                 logger.debug(f"PyPDF2 failed: {e}")
+
+        # ── Fallback 3: full-page OCR (scanned / image-only PDF, no text layer) ─
+        if not text.strip():
+            logger.info("No text layer via pymupdf/pdfplumber/PyPDF2 — trying full-page OCR")
+            if not HAS_OCR:
+                logger.warning(
+                    "EasyOCR is NOT installed — cannot OCR an image-only PDF. "
+                    "Fix: stop Flask, run  pip install easyocr  then restart."
+                )
+            else:
+                text = _ocr_full_pdf_text(path)
+                if text.strip():
+                    logger.info(f"Full-page OCR recovered {len(text)} chars")
 
         if not text.strip():
             raise ValueError("Could not extract text from PDF using any method")
@@ -3129,6 +3357,11 @@ def _strip_degree_suffix(text):
     'Ravi Kumar B.E., M.Tech' → 'Ravi Kumar'
     """
     return _DEGREE_SUFFIX_PAT.sub("", text).strip()
+
+
+_NAME_PHONE_MERGE_RE = re.compile(
+    r"^([A-Za-z][A-Za-z'\-]*(?:\s+[A-Za-z][A-Za-z'\-]*){0,4})\s+(\+?\d[\d\s\-\(\)]{7,}\d)\s*$"
+)
 
 
 def _looks_like_name(line):
@@ -4492,6 +4725,23 @@ def parse_resume_text(text, name_hint=None):
         (i for i, l in enumerate(useful_top_lines) if canonical_section_name(l)),
         len(useful_top_lines),
     )
+    # Pass -1: name merged with a phone number onto one physical line (common
+    # when OCR reads a header's name and phone icon as the same visual row —
+    # confirmed live: "PRAKASH V +91 8825950096"). useful_top_lines excludes
+    # any line containing a phone-like pattern entirely (by design, so a
+    # title/sentence that happens to mention a number isn't miscounted as a
+    # name candidate), which also throws away the real name sitting right
+    # before that number — nothing downstream ever sees it, and a later
+    # short single-word line (e.g. the candidate's city, which still passes
+    # `_looks_like_name` on its own) gets wrongly picked instead. Check the
+    # raw lines (not the filtered list) for just this one shape and use only
+    # the portion before the phone number.
+    if not parsed["full_name"]:
+        for _nl in lines[:5]:
+            _m = _NAME_PHONE_MERGE_RE.match(_nl)
+            if _m and _looks_like_name(_m.group(1)):
+                parsed["full_name"] = _m.group(1)[:80]
+                break
     if not parsed["full_name"]:
         # Pass 0: the name is sometimes combined with a degree/title on one line
         # (e.g. "GURUVIGNESH Y - B.E MBA(PM) Senior Engineer (R&D Medical Device)").
@@ -4604,6 +4854,17 @@ def parse_resume_text(text, name_hint=None):
             r"noida|gurgaon|gurugram|coimbatore|trivandrum|kochi|jaipur|ahmedabad|kolkata|"
             r"ludhiana|chandigarh)\b", re.I
         )
+        # An employment entry's own "<Company>, <City> <Month Year> – Present"
+        # line can mention a city too — never accept it as the location, only
+        # a genuine contact-header line (confirmed live: "HCLTech, Chennai
+        # Aug 2022   Present" was grabbed as location instead of just
+        # "Chennai", because no section heading was recognized early enough
+        # on that resume to stop the header-block scan before reaching it).
+        _loc_date_range_re = re.compile(
+            r'\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+\d{4}\b'
+            r'|\b(?:present|current)\b',
+            re.I
+        )
         # Scoped to the header/contact block only (before the first real
         # section heading, e.g. "Summary") — otherwise this matched the
         # first mention of a country/city ANYWHERE in the first 20 lines,
@@ -4621,6 +4882,8 @@ def parse_resume_text(text, name_hint=None):
             # line is short (a city/state/country list, not a sentence).
             if len(line.split()) > 8:
                 continue
+            if _loc_date_range_re.search(line):
+                continue
             if _loc_city_re.search(line):
                 # Split on pipe/bullet separators first; take only the segment
                 # that contains the city keyword — avoids grabbing "Open to
@@ -4630,6 +4893,14 @@ def parse_resume_text(text, name_hint=None):
                 # Strip email, phone, and icon characters from the city segment
                 loc_line = re.sub(r'[\w.+-]+@[\w.-]+\.[a-z]{2,}', '', _city_seg, flags=re.I)
                 loc_line = re.sub(r'[\+\(]?[\d\s\-\(\)]{7,}', '', loc_line)
+                # Strip a leading contact-field label whose own number was just
+                # removed above but whose text ("Ph.No:") survives untouched,
+                # since it's letters, not digits (confirmed live: produced
+                # "Ph.No: Hyderabad, Telangana." as the location).
+                loc_line = re.sub(
+                    r'^\s*(?:ph\.?\s*no\.?|phone|mobile|mob\.?|tel\.?|cell|contact)\s*[:\-]?\s*',
+                    '', loc_line, flags=re.I,
+                )
                 loc_line = re.sub(r'[^\x20-\x7E]', ' ', loc_line)
                 loc_line = re.sub(r'[,;]+', ',', loc_line)
                 loc_line = re.sub(r',\s*,', ',', loc_line)
@@ -4917,6 +5188,15 @@ _OLLAMA_TEXT_TIMEOUT = int(
 
 _OLLAMA_KEEP_ALIVE = os.environ.get("OLLAMA_KEEP_ALIVE", "30m")
 
+# GPU-hosted model (Vaisesika internal network, OpenAI-compatible API served
+# via vLLM) — tried first for every text LLM call; falls back to the local
+# Ollama model above if the GPU is unreachable (VPN down, server busy, etc.)
+# so the app keeps working either way. Blank GPU_API_BASE_URL disables the
+# GPU path entirely and always uses Ollama.
+_GPU_BASE = os.environ.get("GPU_API_BASE_URL", "")
+_GPU_MODEL = os.environ.get("GPU_MODEL", "Qwen/Qwen3.8-27B")
+_GPU_TIMEOUT = int(os.environ.get("GPU_TIMEOUT", "15"))
+
 _OLLAMA_BUDGET_SECS = int(
     # Was 10s, tuned back when _AI_FALLBACK had no "projects" entry. A
     # heading-less resume (the case that actually needs more than one of
@@ -4995,13 +5275,76 @@ _HEADING_FIELD = {
 
 
 def _ollama_chat(prompt, *, as_json, num_predict, num_ctx=8192, timeout=None):
-    """Single Ollama call. Returns the raw assistant string (or {} dict if as_json).
+    """Single LLM call. Returns the raw assistant string (or {} dict if as_json).
 
-    `timeout` overrides the module-wide _OLLAMA_TEXT_TIMEOUT default for
-    callers that are known to legitimately run longer — kept opt-in so every
-    other existing caller (resume parsing, identity extraction, etc.) keeps
-    its original 60s ceiling unchanged.
+    Tries the GPU-hosted model first (if GPU_API_BASE_URL is configured);
+    falls back to the local Ollama model on any failure (GPU/VPN down,
+    timeout, bad response) so callers always get a best-effort answer
+    rather than a hard failure. Every existing caller (resume parsing,
+    identity extraction, hybrid match judge, interview fitment judge, etc.)
+    goes through this one function, so neither needed to change.
+
+    `timeout` overrides the module-wide default for callers that are known
+    to legitimately run longer — kept opt-in so every other existing caller
+    keeps its original ceiling unchanged.
     """
+    if _GPU_BASE:
+        try:
+            return _gpu_chat(prompt, as_json=as_json, num_predict=num_predict, timeout=timeout)
+        except Exception as e:
+            logger.warning(f"GPU call failed ({e}); falling back to local Ollama")
+    return _ollama_chat_only(prompt, as_json=as_json, num_predict=num_predict, num_ctx=num_ctx, timeout=timeout)
+
+
+def _gpu_chat(prompt, *, as_json, num_predict, timeout=None):
+    """Single call to the GPU-hosted model (OpenAI-compatible /v1/chat/completions
+    served via vLLM). Raises on any failure — the caller (_ollama_chat) catches
+    that and falls back to the local Ollama model, it never surfaces to callers
+    of _ollama_chat directly.
+
+    The model is a "reasoning" model: left to itself, its response includes
+    a separate `reasoning` field (its internal chain-of-thought) alongside
+    `content` (the actual answer) — and for a complex, multi-criteria
+    judgment prompt (e.g. the hybrid-match LLM judge's 9-category + 7-check
+    rubric), confirmed live that this reasoning can run to tens of
+    thousands of characters, consuming the entire token budget and leaving
+    no room for the actual answer regardless of how large that budget is
+    (tested up to 6000 tokens — still not enough). `enable_thinking: False`
+    (a standard option for this model family) turns that off, so every call
+    here answers directly — confirmed live this produces a valid, complete
+    answer in ~13s instead of a runaway/truncated one.
+    """
+    gpu_max_tokens = max(num_predict + 512, 1024)
+    body = {
+        "model": _GPU_MODEL,
+        "messages": [{"role": "user", "content": prompt}],
+        "max_tokens": gpu_max_tokens,
+        "temperature": 0,
+        "chat_template_kwargs": {"enable_thinking": False},
+    }
+    if as_json:
+        body["response_format"] = {"type": "json_object"}
+    url = f"{_GPU_BASE}/v1/chat/completions"
+    logger.info(f"GPU call → {url} model={body['model']} max_tokens={gpu_max_tokens}")
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(body).encode(),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout or _GPU_TIMEOUT) as r:
+        data = json.loads(r.read())
+    content = (data["choices"][0]["message"].get("content") or "").strip()
+    if not content:
+        raise ValueError("GPU response had empty/null content (likely truncated by max_tokens during reasoning)")
+    if not as_json:
+        return content
+    return json.loads(content)  # raises on bad JSON — triggers fallback to Ollama
+
+
+def _ollama_chat_only(prompt, *, as_json, num_predict, num_ctx=8192, timeout=None):
+    """The original, Ollama-only implementation of _ollama_chat — now also
+    used as the fallback path when the GPU model is unreachable or failing."""
     body = {
         "model": _TEXT_MODEL,
         "messages": [{"role": "user", "content": prompt}],
@@ -5786,6 +6129,29 @@ def parse_resume_with_llm_text(path):
 
     # Strip standalone page numbers (e.g. "\n1\n", "\n 2 \n", "\n3" at end)
     raw_text = re.sub(r'\n[ \t]*\d{1,3}[ \t]*(?=\n|$)', '', raw_text)
+
+    # A two-word section heading (e.g. "PROFESSIONAL SUMMARY") whose two words
+    # got split by exactly one line of real body text sandwiched between them
+    # — e.g. "PROFESSIONAL\nSenior ... with 10 years of\nSUMMARY\nexperience
+    # in software testing." This is the same column-interleaving artifact
+    # already handled for adjacent-fragment headings like "REGULATIONS &" +
+    # "STANDARDS" above, but here the extractor's column order placed one real
+    # line of the OTHER column between the two heading words instead of right
+    # next to them. Left unmerged, only the second word ("SUMMARY") is
+    # recognized as a heading, so the sandwiched line — which is usually the
+    # single most important sentence, e.g. "...with 10 years of" — is lost
+    # from the summary entirely and its "N years of experience" phrase is
+    # split in two, breaking years-of-experience detection as well. Confirmed
+    # live on a Prasanth V B-style resume. Only pairs that are already
+    # recognized multi-word headings below are merged, so a false match here
+    # can only ever produce a heading this parser already expects.
+    for _first, _second in (("PROFESSIONAL", "SUMMARY"), ("PROFESSIONAL", "EXPERIENCE"),
+                             ("WORK", "EXPERIENCE"), ("CAREER", "SUMMARY"), ("EXECUTIVE", "SUMMARY")):
+        raw_text = re.sub(
+            rf'(?mi)^[ \t]*{_first}[ \t]*\n(.+)\n[ \t]*{_second}[ \t]*\n',
+            f'{_first} {_second}\n' + r'\1\n',
+            raw_text,
+        )
 
     # ── 1. Base parse via fast regex (instant) ───────────────────────────────────
     # Skip font-metadata name extraction when OCR already injected a "Name:" label —
@@ -10297,7 +10663,8 @@ def dashboard():
         # is still visible on the Requirements and Interview pages themselves.
         recent_interviews = conn.execute(
             """
-            SELECT i.id, i.position, i.interviewer, i.interview_date, i.status,
+            SELECT i.id, i.position, i.interviewer, i.interviewer_email,
+                   i.interview_date, i.interview_time, i.status,
                    i.teams_meeting_id, i.teams_join_url, i.invite_status,
                    r.id AS resume_id, r.full_name,
                    r.requirement_id, req.requirement_code
@@ -12743,7 +13110,7 @@ _CONFIDENCE_SELF_WEIGHT = 0.35
 # so a version bump makes every existing cache entry a miss and forces a
 # fresh, correctly-computed re-assessment instead of serving an old model's
 # number under the new UI.
-_HYBRID_ALGO_VERSION = "hybrid-v8-authenticity-calibration"
+_HYBRID_ALGO_VERSION = "hybrid-v9-gpu-model"
 
 
 def _resume_match_fingerprint(resume_dict):
@@ -13470,6 +13837,103 @@ def jd_management():
                            search_query=search_query)
 
 
+# ── Auto-populate JD fields from an uploaded PDF/DOCX ────────────────────────
+# Mirrors the resume parser's heading-based section split (same idea as
+# _EXACT_HEADINGS in parse_resume_with_llm_text), just with a JD-specific
+# heading vocabulary — a JD has no name/contact/education fields to detect,
+# only title + 3 body sections, so this is deliberately much simpler.
+_JD_TITLE_LABEL_RE = re.compile(r'(?mi)^\s*(?:job\s*title|position|role)\s*[:\-]\s*(.+)$')
+
+_JD_SECTION_HEADINGS = {
+    "responsibilities": [
+        "RESPONSIBILITIES", "KEY RESPONSIBILITIES", "ROLES AND RESPONSIBILITIES",
+        "ROLE AND RESPONSIBILITIES", "JOB RESPONSIBILITIES", "DUTIES", "JOB DUTIES",
+        "DUTIES AND RESPONSIBILITIES", "WHAT YOU WILL DO", "WHAT YOU'LL DO",
+        "JOB DESCRIPTION", "JOB SUMMARY", "ROLE OVERVIEW", "ROLE SUMMARY", "OVERVIEW",
+    ],
+    "requirements": [
+        "REQUIREMENTS", "QUALIFICATIONS", "REQUIRED QUALIFICATIONS", "MINIMUM QUALIFICATIONS",
+        "MUST HAVE", "MUST HAVES", "EXPERIENCE REQUIRED", "EXPERIENCE AND QUALIFICATIONS",
+        "WHAT WE ARE LOOKING FOR", "WHAT WE'RE LOOKING FOR", "DESIRED PROFILE", "ELIGIBILITY",
+        "EDUCATION", "EDUCATION AND EXPERIENCE", "CANDIDATE PROFILE", "WHO YOU ARE",
+    ],
+    "skills": [
+        "SKILLS", "REQUIRED SKILLS", "TECHNICAL SKILLS", "KEY SKILLS", "SKILLS REQUIRED",
+        "CORE SKILLS", "SKILLS AND EXPERTISE", "TOOLS & TECHNOLOGIES", "TOOLS AND TECHNOLOGIES",
+        "TECHNOLOGIES", "COMPETENCIES",
+    ],
+}
+_JD_ALL_HEADINGS = [h for hs in _JD_SECTION_HEADINGS.values() for h in hs]
+_JD_HEADING_FIELD = {h: field for field, hs in _JD_SECTION_HEADINGS.items() for h in hs}
+_JD_HEADING_RE = re.compile(
+    r'(?:^|(?<=\n))\s*(' + '|'.join(re.escape(h) for h in _JD_ALL_HEADINGS) + r')\s*[:\-]?\s*(?=\n|$)',
+    re.IGNORECASE,
+)
+_JD_BULLET_RE = re.compile(r'^[ \t]*[••\-\*●▪·]+[ \t]*')
+
+
+def _clean_jd_list_block(block, split_on_commas=False):
+    """Turns a raw section chunk into clean one-item-per-line text: strips
+    bullet characters and drops blank lines. With split_on_commas=True (only
+    appropriate for a Skills section, never Responsibilities/Requirements —
+    a responsibility sentence often has legitimate commas within one bullet),
+    also splits lines that pack several comma/semicolon-separated skills onto
+    one line into separate lines."""
+    lines = []
+    for raw_line in (block or "").splitlines():
+        line = _JD_BULLET_RE.sub("", raw_line).strip()
+        if not line:
+            continue
+        if split_on_commas and ("," in line or ";" in line):
+            lines.extend(p.strip() for p in re.split(r'[,;]', line) if p.strip())
+        else:
+            lines.append(line)
+    return "\n".join(lines)
+
+
+def parse_jd_text(text, fallback_title=""):
+    """Splits raw JD text (from an uploaded PDF/DOCX) into the fields the JD
+    form needs: title, responsibilities, requirements, skills, keywords.
+    Best-effort — any field it can't confidently find is left empty so the
+    user fills it in rather than seeing something wrong silently saved.
+    """
+    text = (text or "").strip()
+    result = {"title": "", "responsibilities": "", "requirements": "", "skills": "", "keywords": ""}
+    if not text:
+        return result
+
+    m = _JD_TITLE_LABEL_RE.search(text[:500])
+    if m:
+        result["title"] = m.group(1).split("|")[0].strip()[:200]
+    else:
+        first_line = next((l.strip() for l in text.splitlines() if l.strip()), "")
+        # A plausible title line is short and doesn't read like a sentence —
+        # matches the same spirit as the resume parser's name-line heuristics.
+        if first_line and 1 <= len(first_line.split()) <= 8 and not first_line.endswith((".", ":")):
+            result["title"] = first_line[:200]
+    if not result["title"] and fallback_title:
+        result["title"] = fallback_title
+
+    matches = list(_JD_HEADING_RE.finditer(text))
+    buckets = {"responsibilities": [], "requirements": [], "skills": []}
+    for i, hm in enumerate(matches):
+        field = _JD_HEADING_FIELD[hm.group(1).strip().upper()]
+        start = hm.end()
+        end = matches[i + 1].start() if i + 1 < len(matches) else len(text)
+        chunk = text[start:end].strip()
+        if chunk:
+            buckets[field].append(chunk)
+
+    result["responsibilities"] = _clean_jd_list_block("\n".join(buckets["responsibilities"]))
+    result["requirements"] = _clean_jd_list_block("\n".join(buckets["requirements"]))
+    result["skills"] = _clean_jd_list_block("\n".join(buckets["skills"]), split_on_commas=True)
+
+    if result["skills"]:
+        top_skills = [s for s in result["skills"].split("\n") if s][:20]
+        result["keywords"] = ", ".join(top_skills)
+    return result
+
+
 # Every field except the optional file upload is mandatory (2026-08-13:
 # explicit follow-up ask — the form previously only required Job Title,
 # letting a JD save with everything else blank).
@@ -13485,6 +13949,38 @@ def _validate_jd_required_fields(data):
     if missing:
         return f"Please fill in all required fields: {', '.join(missing)}."
     return None
+
+
+@app.route("/api/parse-jd", methods=["POST"])
+def parse_jd_api():
+    """Parses an uploaded JD PDF/DOCX and returns auto-filled form fields —
+    called from jd_form.html as soon as a file is chosen, same pattern as
+    /api/parse-resume on the profile form. Never touches the database."""
+    if not _require_permission("write_jd"):
+        abort(403)
+    uploaded = request.files.get("jd_file")
+    if not uploaded or not uploaded.filename:
+        return jsonify({"success": False, "message": "Please choose a file."}), 400
+    if not allowed_file(uploaded.filename):
+        return jsonify({"success": False, "message": "Please upload a PDF or DOCX file only."}), 400
+    name = secure_filename(uploaded.filename)
+    ext = name.rsplit(".", 1)[1].lower()
+    temp_path = UPLOAD_FOLDER / f"tmp-jd-parse-{uuid.uuid4().hex}.{ext}"
+    try:
+        uploaded.save(str(temp_path))
+        txt = extract_resume_text(temp_path, ext)
+        parsed = parse_jd_text(txt, fallback_title=Path(name).stem)
+        if not any(parsed.values()):
+            return jsonify({
+                "success": False,
+                "message": "Could not find recognizable sections in this file — please fill the fields in manually.",
+            }), 200
+        return jsonify({"success": True, **parsed})
+    except Exception as e:
+        logger.warning(f"parse_jd_api failed: {e}")
+        return jsonify({"success": False, "message": "Could not parse this file — please fill the fields in manually."}), 200
+    finally:
+        temp_path.unlink(missing_ok=True)
 
 
 @app.route("/jd/add", methods=["GET", "POST"])
@@ -13508,10 +14004,18 @@ def jd_add():
             uploaded.seek(0)
             uploaded.save(str(dest))
             data["jd_file"] = save_name
-            if not data["responsibilities"]:
+            # Fills in whichever fields the form still has blank — normally
+            # none (the "Parse JD" step on this page already auto-fills
+            # title/responsibilities/requirements/skills/keywords from this
+            # same file before submit), but this is the safety net for a
+            # direct submit with JS disabled or skipped.
+            if not all(data.get(f) for f in ("title", "responsibilities", "requirements", "skills", "keywords")):
                 try:
                     txt = extract_resume_text(dest, ext)
-                    data["responsibilities"] = (txt or "")[:4000]
+                    jd_parsed = parse_jd_text(txt, fallback_title=Path(name).stem)
+                    for f in ("title", "responsibilities", "requirements", "skills", "keywords"):
+                        if not data.get(f) and jd_parsed.get(f):
+                            data[f] = jd_parsed[f]
                 except Exception:
                     pass
         error = _validate_jd_required_fields(data)
@@ -14874,6 +15378,12 @@ def ensure_interview_schedule_table(conn):
     # every existing interview row keeps working with invite_status
     # defaulting to 'Not Sent'.
     conn.execute("ALTER TABLE interview_schedule ADD COLUMN IF NOT EXISTS interviewer_email TEXT DEFAULT ''")
+    # interviewer_email may hold a comma-separated list (2-4 panelists), not
+    # just one address — see _split_emails(). interview_time is free countdown
+    # text ("HH:MM", 24h) entered alongside interview_date; NULL on any
+    # interview scheduled before this column existed, in which case the Teams
+    # meeting still defaults to 10:00 IST for backward compatibility.
+    conn.execute("ALTER TABLE interview_schedule ADD COLUMN IF NOT EXISTS interview_time TEXT DEFAULT ''")
     conn.execute("ALTER TABLE interview_schedule ADD COLUMN IF NOT EXISTS teams_meeting_id TEXT DEFAULT ''")
     conn.execute("ALTER TABLE interview_schedule ADD COLUMN IF NOT EXISTS teams_join_url TEXT DEFAULT ''")
     conn.execute("ALTER TABLE interview_schedule ADD COLUMN IF NOT EXISTS invite_status TEXT DEFAULT 'Not Sent'")
@@ -15516,8 +16026,12 @@ def schedule_interview():
     data = request.get_json(silent=True) or {}
     resume_id = data.get("resume_id")
     interviewer = (data.get("interviewer") or "").strip()
-    interviewer_email = (data.get("interviewer_email") or "").strip()
+    interviewer_emails = _split_emails(data.get("interviewer_email") or "")
+    if len(interviewer_emails) > 4:
+        return jsonify({"ok": False, "error": "Up to 4 interviewer emails are supported per panel"}), 400
+    interviewer_email = ", ".join(interviewer_emails)
     interview_date = (data.get("interview_date") or "").strip() or None
+    interview_time = (data.get("interview_time") or "").strip()
     status = (data.get("status") or "Scheduled").strip()
     if not resume_id or not interviewer or not interview_date:
         return jsonify({"ok": False, "error": "resume_id, interviewer, and interview_date are required"}), 400
@@ -15530,11 +16044,13 @@ def schedule_interview():
             return jsonify({"ok": False, "error": "Candidate not found"}), 404
         new_interview_id = conn.execute(
             """
-            INSERT INTO interview_schedule (resume_id, position, interviewer, interviewer_email, interview_date, status)
-            VALUES (%s, %s, %s, %s, %s, %s)
+            INSERT INTO interview_schedule
+                (resume_id, position, interviewer, interviewer_email, interview_date, interview_time, status)
+            VALUES (%s, %s, %s, %s, %s, %s, %s)
             RETURNING id
             """,
-            (resume_id, resume_row["title"] or "", interviewer, interviewer_email, interview_date, status),
+            (resume_id, resume_row["title"] or "", interviewer, interviewer_email,
+             interview_date, interview_time, status),
         ).fetchone()["id"]
     log_audit(
         "Interviews", "Schedule", record_id=new_interview_id,
@@ -15567,7 +16083,12 @@ def update_interview_schedule(interview_id):
     """
     data = request.get_json(silent=True) or {}
     interviewer = (data.get("interviewer") or "").strip()
+    interviewer_emails = _split_emails(data.get("interviewer_email") or "")
+    if len(interviewer_emails) > 4:
+        return jsonify({"ok": False, "error": "Up to 4 interviewer emails are supported per panel"}), 400
+    interviewer_email = ", ".join(interviewer_emails)
     interview_date = (data.get("interview_date") or "").strip() or None
+    interview_time = (data.get("interview_time") or "").strip()
     status = (data.get("status") or "").strip()
 
     if status not in INTERVIEW_SCHEDULE_STATUSES:
@@ -15600,10 +16121,11 @@ def update_interview_schedule(interview_id):
         conn.execute(
             """
             UPDATE interview_schedule
-            SET interviewer = %s, interview_date = %s, status = %s
+            SET interviewer = %s, interviewer_email = %s, interview_date = %s,
+                interview_time = %s, status = %s
             WHERE id = %s
             """,
-            (interviewer, interview_date, status, interview_id),
+            (interviewer, interviewer_email, interview_date, interview_time, status, interview_id),
         )
     log_audit(
         "Interviews", "Edit", record_id=interview_id,
@@ -16350,6 +16872,15 @@ def _get_graph_token():
         return None
 
 
+def _split_emails(raw):
+    """Splits a comma/semicolon-separated interviewer_email field (2-4
+    panelists) into a clean list of individual addresses."""
+    if not raw:
+        return []
+    parts = re.split(r"[,;]+", raw)
+    return [p.strip() for p in parts if p.strip()]
+
+
 def _create_teams_meeting(subject, start_dt, end_dt):
     """Creates an online meeting under TEAMS_ORGANIZER_UPN. Returns
     (meeting_id, join_url, error) — error is None on success."""
@@ -16358,7 +16889,7 @@ def _create_teams_meeting(subject, start_dt, end_dt):
         return None, None, "Microsoft Graph not configured"
     try:
         resp = requests.post(
-            f"https://graph.microsoft.com/v1.0/users/{TEAMS_ORGANIZER_UPN}/onlineMeetings",
+            f"https://graph.microsoft.com/v1.0/users/{_TEAMS_ORGANIZER_ID}/onlineMeetings",
             headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
             json={
                 "subject": subject,
@@ -16390,7 +16921,7 @@ def _send_interview_calendar_invite(subject, start_dt, end_dt, attendee_emails, 
         return False, "No attendee email addresses available"
     try:
         resp = requests.post(
-            f"https://graph.microsoft.com/v1.0/users/{TEAMS_ORGANIZER_UPN}/events",
+            f"https://graph.microsoft.com/v1.0/users/{_TEAMS_ORGANIZER_ID}/events",
             headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
             json={
                 "subject": subject,
@@ -16434,8 +16965,8 @@ def _send_teams_interview_invite(interview_id):
         with db_conn() as conn:
             row = conn.execute(
                 """
-                SELECT i.id, i.interviewer, i.interviewer_email, i.interview_date, i.position,
-                       r.full_name, r.email AS candidate_email, r.requirement_id, r.jd_title,
+                SELECT i.id, i.interviewer, i.interviewer_email, i.interview_date, i.interview_time,
+                       i.position, r.full_name, r.email AS candidate_email, r.requirement_id, r.jd_title,
                        req.requirement_code
                 FROM interview_schedule i
                 JOIN resume r ON r.id = i.resume_id
@@ -16456,8 +16987,16 @@ def _send_teams_interview_invite(interview_id):
         subject = f"Interview: {row['full_name']}{jd_part}{req_part}"
 
         interview_date = row["interview_date"]
+        interview_time = (row["interview_time"] or "").strip()
         if interview_date:
-            start_dt = datetime.combine(interview_date, datetime.min.time()).replace(hour=10, tzinfo=timezone.utc)
+            hour, minute = 10, 0  # fallback for interviews scheduled before the time field existed
+            if interview_time:
+                try:
+                    hour, minute = (int(p) for p in interview_time.split(":")[:2])
+                except ValueError:
+                    pass
+            start_dt_ist = datetime.combine(interview_date, datetime.min.time()).replace(hour=hour, minute=minute)
+            start_dt = (start_dt_ist - INTERVIEW_TIME_ZONE_OFFSET).replace(tzinfo=timezone.utc)
         else:
             start_dt = datetime.now(timezone.utc)
         end_dt = start_dt + timedelta(hours=1)
@@ -16476,7 +17015,7 @@ def _send_teams_interview_invite(interview_id):
             f"<p>Interviewer: {row['interviewer'] or '—'}</p>"
             f'<p><a href="{join_url}">Join Microsoft Teams Meeting</a></p>'
         )
-        attendee_emails = [row["candidate_email"], row["interviewer_email"]]
+        attendee_emails = [row["candidate_email"]] + _split_emails(row["interviewer_email"])
         invite_ok, invite_err = _send_interview_calendar_invite(subject, start_dt, end_dt, attendee_emails, body_html)
 
         if invite_ok:
@@ -16544,6 +17083,7 @@ def _inject_auth_context():
         "current_role": session.get("role"),
         "current_user_id": session.get("user_id"),
         "role_labels": ROLE_LABELS,
+        "sso_enabled": bool(AZURE_TENANT_ID and AZURE_CLIENT_ID and AZURE_CLIENT_SECRET and AZURE_SSO_REDIRECT_URI),
         # Single source of truth shared with the backend's own gating
         # (_require_permission) — templates hide a button with the exact
         # same permission check the route itself enforces, so there's no
@@ -16567,6 +17107,8 @@ _LOGIN_EXEMPT_ENDPOINTS = {
     # Machine-to-machine route — authenticates its own callers via the
     # X-Api-Key header (see ingest_resume_api) instead of a browser session.
     "ingest_resume_api",
+    # Microsoft SSO sign-in — by definition reached before a session exists.
+    "microsoft_login", "microsoft_callback",
 }
 
 
@@ -16770,6 +17312,134 @@ def logout():
     else:
         log_audit("Auth", "Logout", record_label=username, status="Success")
     return redirect(url_for("login"))
+
+
+@app.route("/auth/microsoft/login")
+def microsoft_login():
+    """Starts the Microsoft SSO sign-in (OAuth2 authorization-code flow).
+
+    Reuses the same Azure app registration as the Teams integration, but
+    this is a DELEGATED (user sign-in) flow, not the app-only
+    (client-credentials) flow Teams uses — requires its own redirect URI
+    and delegated Graph permissions (openid, profile, email, User.Read)
+    granted in Azure Portal, separate from the Teams app-only permissions.
+    """
+    if not (AZURE_TENANT_ID and AZURE_CLIENT_ID and AZURE_CLIENT_SECRET and AZURE_SSO_REDIRECT_URI):
+        flash("Microsoft sign-in is not configured yet.", "error")
+        return redirect(url_for("login"))
+    state = uuid.uuid4().hex
+    session["sso_state"] = state
+    session["sso_next"] = request.args.get("next", "")
+    params = {
+        "client_id": AZURE_CLIENT_ID,
+        "response_type": "code",
+        "redirect_uri": AZURE_SSO_REDIRECT_URI,
+        "response_mode": "query",
+        "scope": "openid profile email User.Read",
+        "state": state,
+    }
+    from urllib.parse import urlencode
+    return redirect(
+        f"https://login.microsoftonline.com/{AZURE_TENANT_ID}/oauth2/v2.0/authorize?{urlencode(params)}"
+    )
+
+
+@app.route("/auth/microsoft/callback")
+def microsoft_callback():
+    """Completes Microsoft SSO sign-in.
+
+    Only an email already provisioned in User Management (an existing,
+    active app_user row) can sign in this way — Microsoft SSO replaces how
+    a known user proves who they are, it does not by itself grant access to
+    anyone with a valid Vaisesika Microsoft account. An unrecognized or
+    inactive email is rejected with the same generic message as a bad
+    password, so this never confirms or denies which emails exist in the
+    system.
+    """
+    error = request.args.get("error")
+    if error:
+        flash("Microsoft sign-in was cancelled or failed.", "error")
+        return redirect(url_for("login"))
+
+    state = request.args.get("state")
+    expected_state = session.pop("sso_state", None)
+    next_url = session.pop("sso_next", "") or None
+    if not state or not expected_state or state != expected_state:
+        flash("Sign-in session expired or invalid. Please try again.", "error")
+        return redirect(url_for("login"))
+
+    code = request.args.get("code")
+    if not code:
+        flash("Microsoft sign-in did not return an authorization code.", "error")
+        return redirect(url_for("login"))
+
+    try:
+        token_resp = requests.post(
+            f"https://login.microsoftonline.com/{AZURE_TENANT_ID}/oauth2/v2.0/token",
+            data={
+                "client_id": AZURE_CLIENT_ID,
+                "client_secret": AZURE_CLIENT_SECRET,
+                "grant_type": "authorization_code",
+                "code": code,
+                "redirect_uri": AZURE_SSO_REDIRECT_URI,
+                "scope": "openid profile email User.Read",
+            },
+            timeout=15,
+        )
+        token_resp.raise_for_status()
+        access_token = token_resp.json()["access_token"]
+
+        me_resp = requests.get(
+            "https://graph.microsoft.com/v1.0/me?$select=mail,userPrincipalName,displayName",
+            headers={"Authorization": f"Bearer {access_token}"},
+            timeout=15,
+        )
+        me_resp.raise_for_status()
+        me = me_resp.json()
+    except Exception as e:
+        logger.warning(f"Microsoft SSO callback failed: {e}")
+        flash("Microsoft sign-in failed. Please try again or use your password.", "error")
+        return redirect(url_for("login"))
+
+    sso_email = (me.get("mail") or me.get("userPrincipalName") or "").strip().lower()
+    if not sso_email:
+        flash("Invalid username or password.", "error")
+        return redirect(url_for("login"))
+
+    with db_conn() as conn:
+        ensure_users_table(conn)
+        row = conn.execute(
+            "SELECT * FROM app_user WHERE LOWER(email) = %s", (sso_email,)
+        ).fetchone()
+
+    if not row or not row["is_active"]:
+        log_audit("Auth", "Login", record_label=sso_email, status="Failure",
+                  details="Microsoft SSO — no matching active account")
+        flash("Invalid username or password.", "error")
+        return redirect(url_for("login"))
+    if row["locked_at"] and row["role"] != "admin":
+        log_audit("Auth", "Login", record_label=row["username"], status="Failure",
+                  details="Microsoft SSO — account locked")
+        flash("Your account has been locked due to too many failed login attempts. "
+              "Please contact your administrator to unlock it.", "error")
+        return redirect(url_for("login"))
+
+    with db_conn() as conn:
+        conn.execute(
+            "UPDATE app_user SET failed_login_attempts = 0, last_login_at = NOW() WHERE id = %s",
+            (row["id"],),
+        )
+    session["user_id"] = row["id"]
+    session["username"] = row["username"]
+    session["full_name"] = row["full_name"]
+    session["role"] = row["role"]
+    session["last_active"] = datetime.now(timezone.utc).isoformat()
+    session["password_changed_at"] = (
+        row["password_changed_at"].isoformat() if row["password_changed_at"] else None
+    )
+    log_audit("Auth", "Login", record_label=row["username"], status="Success",
+              details="via Microsoft SSO")
+    return redirect(next_url or url_for("dashboard"))
 
 
 @app.route("/change-expired-password", methods=["GET", "POST"])

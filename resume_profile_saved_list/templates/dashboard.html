@@ -274,12 +274,16 @@
                 <input id="schedInterviewer" placeholder="e.g. David Lee">
             </div>
             <div>
-                <label for="schedInterviewerEmail">Interviewer Email <span class="muted" style="font-weight:400;">(optional, for Teams invite)</span></label>
-                <input id="schedInterviewerEmail" type="email" placeholder="e.g. david.lee@company.com">
+                <label for="schedInterviewerEmail">Interviewer Email(s) <span class="muted" style="font-weight:400;">(optional, for Teams invite — up to 4, comma-separated)</span></label>
+                <input id="schedInterviewerEmail" placeholder="e.g. david.lee@company.com, priya.r@company.com">
             </div>
             <div>
                 <label for="schedDate">Date</label>
                 <input id="schedDate" type="date">
+            </div>
+            <div>
+                <label for="schedTime">Time <span class="muted" style="font-weight:400;">(IST)</span></label>
+                <input id="schedTime" type="time" value="10:00">
             </div>
             <div>
                 <label for="schedStatus">Status</label>
@@ -310,8 +314,16 @@
                 <input id="editIvInterviewer" placeholder="e.g. David Lee">
             </div>
             <div>
+                <label for="editIvInterviewerEmail">Interviewer Email(s) <span class="muted" style="font-weight:400;">(up to 4, comma-separated)</span></label>
+                <input id="editIvInterviewerEmail" placeholder="e.g. david.lee@company.com, priya.r@company.com">
+            </div>
+            <div>
                 <label for="editIvDate">Date</label>
                 <input id="editIvDate" type="date">
+            </div>
+            <div>
+                <label for="editIvTime">Time <span class="muted" style="font-weight:400;">(IST)</span></label>
+                <input id="editIvTime" type="time">
             </div>
             <div>
                 <label for="editIvStatus">Status</label>
@@ -346,7 +358,7 @@
                 </td>
                 <td>{{ iv.position or '—' }}</td>
                 <td>{{ iv.interviewer or '—' }}</td>
-                <td>{{ iv.interview_date.strftime('%Y-%m-%d') if iv.interview_date else '—' }}</td>
+                <td>{{ iv.interview_date.strftime('%Y-%m-%d') if iv.interview_date else '—' }}{{ ' ' + iv.interview_time if iv.interview_time else '' }}</td>
                 <td><span class="role-badge">{{ iv.status }}</span></td>
                 <td>
                     {% if iv.invite_status == 'Sent' and iv.teams_join_url %}
@@ -364,7 +376,9 @@
                             data-id="{{ iv.id }}"
                             data-candidate="{{ iv.full_name }}"
                             data-interviewer="{{ iv.interviewer or '' }}"
+                            data-interviewer-email="{{ iv.interviewer_email or '' }}"
                             data-date="{{ iv.interview_date.strftime('%Y-%m-%d') if iv.interview_date else '' }}"
+                            data-time="{{ iv.interview_time or '' }}"
                             data-status="{{ iv.status }}">Edit</button>
                     {% endif %}
                 </td>
@@ -550,9 +564,16 @@
             var interviewer = document.getElementById('schedInterviewer').value.trim();
             var interviewerEmail = document.getElementById('schedInterviewerEmail').value.trim();
             var date = document.getElementById('schedDate').value;
+            var time = document.getElementById('schedTime').value;
             var status = document.getElementById('schedStatus').value;
             if (!resumeId || !interviewer || !date) {
                 msg.textContent = 'Please select a candidate, interviewer, and date.';
+                msg.style.color = '#dc2626';
+                msg.style.display = 'block';
+                return;
+            }
+            if (interviewerEmail.split(',').filter(function (e) { return e.trim(); }).length > 4) {
+                msg.textContent = 'Up to 4 interviewer emails are supported per panel.';
                 msg.style.color = '#dc2626';
                 msg.style.display = 'block';
                 return;
@@ -562,7 +583,8 @@
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
                     resume_id: parseInt(resumeId), interviewer: interviewer,
-                    interviewer_email: interviewerEmail, interview_date: date, status: status
+                    interviewer_email: interviewerEmail, interview_date: date,
+                    interview_time: time, status: status
                 })
             }).then(function (r) { return r.json(); }).then(function (d) {
                 if (d.ok) {
@@ -609,7 +631,9 @@
             editIdInput = btn.getAttribute('data-id');
             document.getElementById('editIvCandidate').value = btn.getAttribute('data-candidate') || '';
             document.getElementById('editIvInterviewer').value = btn.getAttribute('data-interviewer') || '';
+            document.getElementById('editIvInterviewerEmail').value = btn.getAttribute('data-interviewer-email') || '';
             document.getElementById('editIvDate').value = btn.getAttribute('data-date') || '';
+            document.getElementById('editIvTime').value = btn.getAttribute('data-time') || '';
             document.getElementById('editIvStatus').value = btn.getAttribute('data-status') || 'Scheduled';
             editMsg.style.display = 'none';
             editWrap.style.display = 'block';
@@ -624,7 +648,9 @@
     if (saveEditBtn) {
         saveEditBtn.addEventListener('click', function () {
             var interviewer = document.getElementById('editIvInterviewer').value.trim();
+            var interviewerEmail = document.getElementById('editIvInterviewerEmail').value.trim();
             var date = document.getElementById('editIvDate').value;
+            var time = document.getElementById('editIvTime').value;
             var status = document.getElementById('editIvStatus').value;
             if (!interviewer || !date) {
                 editMsg.textContent = 'Please enter an interviewer and date.';
@@ -632,10 +658,19 @@
                 editMsg.style.display = 'block';
                 return;
             }
+            if (interviewerEmail.split(',').filter(function (e) { return e.trim(); }).length > 4) {
+                editMsg.textContent = 'Up to 4 interviewer emails are supported per panel.';
+                editMsg.style.color = '#dc2626';
+                editMsg.style.display = 'block';
+                return;
+            }
             fetch('/api/interview/' + editIdInput + '/update', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ interviewer: interviewer, interview_date: date, status: status })
+                body: JSON.stringify({
+                    interviewer: interviewer, interviewer_email: interviewerEmail,
+                    interview_date: date, interview_time: time, status: status
+                })
             }).then(function (r) { return r.json(); }).then(function (d) {
                 if (d.ok) {
                     location.reload();
