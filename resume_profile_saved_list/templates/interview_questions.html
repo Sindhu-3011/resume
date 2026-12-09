@@ -9,11 +9,20 @@
         <p class="muted">Questions specific to this JD — edit, delete, or add your own before the interview.</p>
     </div>
     <div style="display:flex; gap:10px; flex-wrap:wrap; align-items:flex-start;">
+        {% if can_write('write_jd') and has_questions %}
+            {% set regen_left = 3 - (jd.iq_regenerate_count or 0) %}
+            {% if regen_left > 0 %}
+            <button type="button" class="button secondary" id="regenerateBtn">Regenerate Questions ({{ regen_left }} left)</button>
+            {% endif %}
+        {% endif %}
         <a class="button secondary" href="{{ url_for('jd_detail', jd_id=jd.id) }}">← Back to JD</a>
     </div>
 </section>
 
 <p id="generateStatus" class="muted" style="display:none; margin:-8px 0 16px;"></p>
+{% if can_write('write_jd') and has_questions and (jd.iq_regenerate_count or 0) >= 3 %}
+<p class="muted" style="margin:-8px 0 16px;">Maximum of 3 regenerations reached for this JD — existing questions can still be edited, deleted, or added to manually.</p>
+{% endif %}
 
 {% if not has_questions %}
 <div class="card" style="text-align:center; padding:48px 24px;" id="emptyState">
@@ -193,14 +202,15 @@
 
     // Auto-generate exactly once: only fires when this JD has zero questions
     // saved yet. Once any questions exist for a JD (generated or manually
-    // added), this never runs again for that JD — nothing here ever
-    // deletes or replaces an existing set. There is no manual
-    // generate/regenerate control for normal use.
+    // added), this never runs again for that JD on page load — the
+    // Regenerate button (below) is the only other way to call this same
+    // endpoint, and neither path ever deletes what's already there.
     var hasQuestions = {{ 'true' if has_questions else 'false' }};
-    if (!hasQuestions) {
-        var generateStatus = document.getElementById('generateStatus');
+    var generateStatus = document.getElementById('generateStatus');
+
+    function runGenerate(waitMessage) {
         generateStatus.style.display = '';
-        generateStatus.textContent = 'Building this JD\'s first set of interview questions — this can take a few minutes on local hardware, please wait.';
+        generateStatus.textContent = waitMessage;
         fetch('/jd/' + JD_ID + '/interview-questions/generate', {method: 'POST'})
             .then(function (r) { return r.json(); })
             .then(function (d) {
@@ -213,6 +223,17 @@
             .catch(function () {
                 generateStatus.textContent = 'Unable to generate interview questions. Please try again.';
             });
+    }
+
+    if (!hasQuestions) {
+        runGenerate('Building this JD\'s first set of interview questions — this can take a few minutes on local hardware, please wait.');
+    }
+
+    var regenerateBtn = document.getElementById('regenerateBtn');
+    if (regenerateBtn) {
+        regenerateBtn.addEventListener('click', function () {
+            runGenerate('Generating another set of interview questions — this can take a few minutes on local hardware, please wait. Existing questions won\'t be removed.');
+        });
     }
 })();
 </script>

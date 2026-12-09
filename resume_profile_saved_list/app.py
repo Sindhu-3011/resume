@@ -5197,6 +5197,20 @@ _GPU_BASE = os.environ.get("GPU_API_BASE_URL", "")
 _GPU_MODEL = os.environ.get("GPU_MODEL", "Qwen/Qwen3.8-27B")
 _GPU_TIMEOUT = int(os.environ.get("GPU_TIMEOUT", "15"))
 
+# Circuit breaker: when the GPU host is on a network this process can't
+# reach at all (e.g. the hosted/Azure deployment, which has no route to the
+# office LAN the GPU lives on), every single call would otherwise waste a
+# full _GPU_TIMEOUT on a connection that can never succeed before falling
+# back to Ollama — multiplied by however many sequential calls one request
+# makes (e.g. 5 for interview question generation), that's minutes of pure
+# waiting on a doomed connection. Once a GPU call fails with a connection-level
+# error (not a one-off slow response), skip attempting it for this cooldown
+# window and go straight to Ollama; a later call naturally retries the GPU
+# once the cooldown lapses, so a transient blip or the VPN coming back up
+# recovers on its own without needing a restart.
+_GPU_FAILURE_COOLDOWN = 60
+_gpu_last_failure_ts = 0.0
+
 _OLLAMA_BUDGET_SECS = int(
     # Was 10s, tuned back when _AI_FALLBACK had no "projects" entry. A
     # heading-less resume (the case that actually needs more than one of
@@ -5288,10 +5302,12 @@ def _ollama_chat(prompt, *, as_json, num_predict, num_ctx=8192, timeout=None):
     to legitimately run longer — kept opt-in so every other existing caller
     keeps its original ceiling unchanged.
     """
-    if _GPU_BASE:
+    global _gpu_last_failure_ts
+    if _GPU_BASE and (time.time() - _gpu_last_failure_ts) >= _GPU_FAILURE_COOLDOWN:
         try:
             return _gpu_chat(prompt, as_json=as_json, num_predict=num_predict, timeout=timeout)
         except Exception as e:
+            _gpu_last_failure_ts = time.time()
             logger.warning(f"GPU call failed ({e}); falling back to local Ollama")
     return _ollama_chat_only(prompt, as_json=as_json, num_predict=num_predict, num_ctx=num_ctx, timeout=timeout)
 
@@ -11708,6 +11724,11 @@ def ensure_jd_table(conn):
             updated_at       TIMESTAMP DEFAULT NOW()
         )
     """)
+    # Counts "Regenerate Questions" clicks only (not the one-time automatic
+    # first generation) — capped at 3 in generate_interview_questions to
+    # keep each category's question list from growing unbounded, since
+    # Regenerate always appends rather than replacing.
+    conn.execute("ALTER TABLE job_description ADD COLUMN IF NOT EXISTS iq_regenerate_count INTEGER DEFAULT 0")
 
 
 # Single source of truth for the position-status enum — shared by JD Management
@@ -14826,13 +14847,20 @@ def jd_interview_questions(jd_id):
 
 @app.route("/jd/<int:jd_id>/interview-questions/generate", methods=["POST"])
 def generate_interview_questions(jd_id):
-    """Generates (or regenerates) the full ~25-question set for one JD. Runs
-    5 sequential Ollama calls (2 Technical + 1 each of Functional/Scenario/
-    Behavioral) — see _INTERVIEW_QUESTION_BATCHES and
-    _generate_interview_questions_for_category for why. A batch that comes
-    back empty (model failure/timeout for just that call) is simply omitted
-    rather than failing the whole request; only a total Ollama outage
-    (every batch empty) is reported as an error.
+    """Generates another ~25-question set (2 Technical + 1 each of
+    Functional/Scenario/Behavioral — see _INTERVIEW_QUESTION_BATCHES and
+    _generate_interview_questions_for_category) for one JD and appends it
+    to whatever questions already exist. Never deletes: used both for a
+    brand-new JD's one-time auto-generation (nothing to preserve yet) and
+    for a recruiter-triggered "Regenerate" click on a JD that already has
+    questions (interview_questions.html), where manually-added/edited
+    questions and earlier generated batches must survive untouched — a
+    recruiter clicking Regenerate wants more/different options, not to
+    lose their own edits.
+
+    A batch that comes back empty (model failure/timeout for just that
+    call) is simply omitted rather than failing the whole request; only a
+    total Ollama outage (every batch empty) is reported as an error.
 
     Gated on view_jd (not write_jd): every role that can view a JD at all
     can trigger its own one-time auto-generation (see interview_questions.html's
@@ -14844,10 +14872,24 @@ def generate_interview_questions(jd_id):
         abort(403)
     with db_conn() as conn:
         ensure_jd_table(conn)
+        ensure_interview_questions_table(conn)
         jd = conn.execute("SELECT * FROM job_description WHERE id = %s", (jd_id,)).fetchone()
         if not jd:
             return jsonify({"success": False, "message": "Job Description not found"}), 404
         jd_dict = dict(jd)
+        existing_count = conn.execute(
+            "SELECT COUNT(*) AS c FROM interview_questions WHERE jd_id = %s", (jd_id,)
+        ).fetchone()["c"]
+
+    # Only a "Regenerate" click (JD already has questions) counts against the
+    # cap — the one-time automatic first generation (existing_count == 0)
+    # never does, so it always succeeds regardless of past regenerate usage.
+    is_regenerate = existing_count > 0
+    if is_regenerate and jd_dict.get("iq_regenerate_count", 0) >= 3:
+        return jsonify({
+            "success": False,
+            "message": "Maximum of 3 regenerations reached for this JD.",
+        }), 400
 
     jd_text = _build_jd_text_for_questions(jd_dict)
     all_questions = []
@@ -14867,7 +14909,6 @@ def generate_interview_questions(jd_id):
 
     with db_conn() as conn:
         ensure_interview_questions_table(conn)
-        conn.execute("DELETE FROM interview_questions WHERE jd_id = %s", (jd_id,))
         for q in all_questions:
             conn.execute(
                 """
@@ -14876,6 +14917,11 @@ def generate_interview_questions(jd_id):
                 VALUES (%s, %s, %s, %s, %s, %s)
                 """,
                 (jd_id, q["category"], q["question"], q["expected_answer"], q["key_points"], q["difficulty"]),
+            )
+        if is_regenerate:
+            conn.execute(
+                "UPDATE job_description SET iq_regenerate_count = iq_regenerate_count + 1 WHERE id = %s",
+                (jd_id,),
             )
 
     log_audit("JD Management", "Generate Interview Questions", record_id=jd_id,
@@ -17724,6 +17770,15 @@ except Exception as e:
 
 
 if __name__ == "__main__":
+    # The hosted deployment serves HTTPS using a free Let's Encrypt cert
+    # (see ssl/) so Microsoft SSO's redirect_uri can be https:// — Azure AD
+    # rejects plain http:// redirect URIs except for localhost. Local dev
+    # has no ssl/ folder, so it falls back to plain HTTP automatically.
+    _ssl_dir = Path(__file__).parent / "ssl"
+    _ssl_cert = next(_ssl_dir.glob("*-chain.pem"), None) if _ssl_dir.is_dir() else None
+    _ssl_key = next(_ssl_dir.glob("*-key.pem"), None) if _ssl_dir.is_dir() else None
+    _ssl_context = (str(_ssl_cert), str(_ssl_key)) if _ssl_cert and _ssl_key else None
+
     app.run(
         debug=True,
         use_reloader=False,
@@ -17736,5 +17791,6 @@ if __name__ == "__main__":
         # so there's no shared connection for concurrent requests to race on.
         threaded=True,
         port=5001,
-        host="0.0.0.0"
+        host="0.0.0.0",
+        ssl_context=_ssl_context
     )
