@@ -1,4 +1,4 @@
-from flask import Flask, render_template, request, redirect, url_for, flash, jsonify, send_from_directory, abort, send_file, session
+from flask import Flask, render_template, request, redirect, url_for, flash, jsonify, send_from_directory, abort, send_file, session, has_request_context
 import psycopg2
 from io import BytesIO, StringIO
 from reportlab.lib.pagesizes import letter, A4
@@ -106,8 +106,11 @@ SMTP_USE_TLS = os.environ.get("SMTP_USE_TLS", "true").lower() == "true"
 # interviews) — same "blank means skip, don't fail" pattern as SMTP above. No
 # Azure AD app registration exists yet; see AZURE_SETUP.md for the exact
 # Azure Portal steps (app registration, application-type Graph permissions
-# OnlineMeetings.ReadWrite.All + Calendars.ReadWrite with admin consent,
-# client secret) to get real values for these. Until AZURE_TENANT_ID is set,
+# OnlineMeetings.ReadWrite.All + Calendars.ReadWrite + OnlineMeetingTranscript.Read.All
+# with admin consent, client secret) to get real values for these. The last
+# of those three is what lets auto-fetch of a finished interview's transcript
+# work at all — without it, _graph_list_meeting_transcripts gets a 403
+# Forbidden from Graph every time, forever. Until AZURE_TENANT_ID is set,
 # every Graph call short-circuits and the interview is still saved normally
 # with invite_status = 'Skipped (not configured)'.
 AZURE_TENANT_ID = os.environ.get("AZURE_TENANT_ID", "")
@@ -125,6 +128,27 @@ TEAMS_ORGANIZER_UPN = os.environ.get("TEAMS_ORGANIZER_UPN", "")
 # Users > that user > Object ID) and it's used instead of the UPN below.
 TEAMS_ORGANIZER_OBJECT_ID = os.environ.get("TEAMS_ORGANIZER_OBJECT_ID", "")
 _TEAMS_ORGANIZER_ID = TEAMS_ORGANIZER_OBJECT_ID or TEAMS_ORGANIZER_UPN
+
+# Google Calendar (external interview discovery) — finds interviews a
+# recruiter scheduled by hand directly in their own Google Calendar
+# (vaisesika.in is Google Workspace, not Microsoft — see GOOGLE_CALENDAR_SETUP.md)
+# instead of through this app's own "Schedule Interview" flow, and surfaces
+# them on the dashboard calendar too. Needs a Google Cloud service account
+# whose Client ID a Google Workspace super admin has authorized for
+# domain-wide delegation with the calendar.readonly scope — until that's
+# done and this path is set, every sync pass is a no-op, same "blank means
+# skip, don't fail" pattern as every other optional integration here.
+GOOGLE_SERVICE_ACCOUNT_KEY_FILE = os.environ.get("GOOGLE_SERVICE_ACCOUNT_KEY_FILE", "")
+
+# Substring match (case-insensitive) against a calendar event's title is how
+# the external-calendar sync decides an event IS a candidate interview worth
+# pulling onto the dashboard, vs. any other meeting on a recruiter's
+# calendar. Edit this list to tune it.
+EXTERNAL_INTERVIEW_TITLE_KEYWORDS = [
+    "interview", "screening", "technical round", "technical discussion",
+    "hr round", "hr discussion", "l1 round", "l2 round", "l3 round",
+    "panel round", "final round",
+]
 
 # Microsoft SSO ("Sign in with Microsoft") — reuses the same Azure app
 # registration as the Teams integration above, but needs its own delegated
@@ -257,7 +281,7 @@ SECTION_ALIASES = {
         "professional skills", "functional skills",
         "competencies", "core competencies", "key competencies",
         "professional competencies", "technical competencies",
-        "skills and competencies", "competency profile",
+        "skills and competencies", "skills and core competencies", "competency profile",
         "technologies", "tools and technologies", "tools",
         "technical tools", "software tools", "tools and software",
         "tools and applications", "tools applications", "tools and skills",
@@ -2796,7 +2820,16 @@ def _strip_repeated_name_header_lines(lines):
 
 
 def canonical_section_name(line):
-    cleaned = re.sub(r"[^a-zA-Z ]", " ", line).lower()
+    # "&" previously vanished entirely (stripped as a non-letter), so a
+    # compound heading like "Skills & Core Competencies" cleaned to "skills
+    # core competencies" — not in SECTION_ALIASES, only "skills and
+    # competencies" was — leaving that whole heading unrecognized. The
+    # section-cutting logic then had no boundary there at all, so its
+    # content stayed attached to whatever section came before it (Summary)
+    # instead of starting a new one. Normalizing "&" to " and " first makes
+    # it match the spelled-out alias wording every other entry here uses.
+    cleaned = re.sub(r"&", " and ", line)
+    cleaned = re.sub(r"[^a-zA-Z ]", " ", cleaned).lower()
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
     if not cleaned:
         return None
@@ -4851,8 +4884,21 @@ def parse_resume_text(text, name_hint=None):
     if not parsed["location"]:
         _loc_city_re = re.compile(
             r"\b(india|karnataka|bangalore|bengaluru|chennai|hyderabad|pune|mumbai|delhi|"
-            r"noida|gurgaon|gurugram|coimbatore|trivandrum|kochi|jaipur|ahmedabad|kolkata|"
-            r"ludhiana|chandigarh)\b", re.I
+            r"noida|gurgaon|gurugram|coimbatore|trivandrum|thiruvananthapuram|kochi|cochin|"
+            r"jaipur|ahmedabad|kolkata|ludhiana|chandigarh|"
+            # Expanded after a live case: a candidate's address mentioned
+            # "Vizag" and "Andhra Pradesh" — neither in the original list —
+            # and had no other recognizable location anywhere in the resume,
+            # so parsing silently left location blank despite it being
+            # right there in the header. Covers more major cities/states so
+            # the same gap doesn't recur for the next unlisted one.
+            r"visakhapatnam|vizag|vijayawada|guntur|warangal|mysuru|mysore|mangalore|"
+            r"mangaluru|salem|madurai|tiruchirappalli|tirupati|lucknow|kanpur|indore|bhopal|"
+            r"nagpur|nashik|surat|vadodara|patna|ranchi|bhubaneswar|guwahati|thane|"
+            r"navi\s+mumbai|faridabad|ghaziabad|"
+            r"andhra\s+pradesh|telangana|tamil\s+nadu|kerala|maharashtra|gujarat|rajasthan|"
+            r"punjab|haryana|uttar\s+pradesh|madhya\s+pradesh|west\s+bengal|bihar|odisha|"
+            r"assam|goa)\b", re.I
         )
         # An employment entry's own "<Company>, <City> <Month Year> – Present"
         # line can mention a city too — never accept it as the location, only
@@ -6227,6 +6273,12 @@ def parse_resume_with_llm_text(path):
         "PROFESSIONAL SUMMARY", "PROFILE SUMMARY", "APPLICATIONS SUMMARY",
         "EXECUTIVE SUMMARY", "CAREER OBJECTIVE", "PROFESSIONAL PROFILE", "PROFILE",
         "AREAS OF EXPERTISE", "TECHNICAL SKILLS", "TECHINCAL SKILLS", "CORE COMPETENCIES", "KEY SKILLS",
+        # Live case: this combined heading wasn't recognized at all, so
+        # nothing stopped the preceding Professional Summary section from
+        # reading straight through its content — the skills text ended up
+        # duplicated into both Summary and Skills instead of staying only
+        # in Skills.
+        "SKILLS & CORE COMPETENCIES", "SKILLS AND CORE COMPETENCIES",
         "ACADEMIC BACKGROUND", "ACADEMIC QUALIFICATIONS",
         "ACADEMIC QUALIFICATIONS/CERTIFICATIONS", "ACADEMIC QUALIFICATIONS AND CERTIFICATIONS",
         "EDUCATIONAL QUALIFICATION", "EDUCATIONAL QUALIFICATIONS",
@@ -6335,6 +6387,7 @@ def parse_resume_with_llm_text(path):
                  "KEY RESPONSIBILITIES", "RESPONSIBILITIES"):
             return "experience"
         if u in ("SKILLS", "TECHNICAL SKILLS", "TECHINCAL SKILLS", "KEY SKILLS", "CORE SKILLS", "CORE COMPETENCIES",
+                 "SKILLS & CORE COMPETENCIES", "SKILLS AND CORE COMPETENCIES",
                  "AREAS OF EXPERTISE", "AREA OF EXPERTISE", "EXPERTISE",
                  "TECHNICAL SKILLS & TOOLS", "TECHNICAL SKILLS AND TOOLS",
                  "TECHNICAL & OTHER PROFICIENCY", "TECHNICAL EXPERTISE",
@@ -8212,12 +8265,15 @@ def edit_resume(resume_id=None):
                 )
                 merged["id"] = resume_id
 
-                # Captured before the UPDATE purely so the log line below can
-                # show old -> new — not used for any matching decision.
+                # Captured before the UPDATE: title for the log line below,
+                # and a full row so its match fingerprint can be compared
+                # against the post-edit one (see the re-assessment trigger
+                # further down) — not used for any matching decision itself.
                 _prev_row = conn.execute(
-                    "SELECT title FROM resume WHERE id = %s", (resume_id,)
+                    "SELECT * FROM resume WHERE id = %s", (resume_id,)
                 ).fetchone()
                 _prev_title = _prev_row["title"] if _prev_row else None
+                _prev_fingerprint = _resume_match_fingerprint(dict(_prev_row)) if _prev_row else None
 
                 conn.execute(
                     """
@@ -8248,32 +8304,42 @@ def edit_resume(resume_id=None):
 
                 sync_skills(conn, resume_id, merged.get("skills", ""))
 
-                try:
-                    jds_for_ranking = conn.execute(
-                        "SELECT * FROM job_description WHERE position_status = %s",
-                        (DEFAULT_POSITION_STATUS,),
-                    ).fetchall()
-                    # Role & Group ("title") drives _quick_estimate_jd_match's
-                    # role-match bonus, so re-running this here on every Save
-                    # re-evaluates candidate JD selection against whatever the
-                    # title is NOW — never a stale, pre-edit selection. Logged
-                    # explicitly so a Role/Group edit's effect on matching is
-                    # verifiable without a debugger: which title was in effect,
-                    # and exactly which JDs the re-run selected as top-3.
-                    if _prev_title != merged.get("title"):
+                # Only worth re-running the (real, Ollama-backed) background
+                # assessment if something that could actually change a match
+                # result changed — Role & Group (shifts which JDs rank in the
+                # top 3) or the content fingerprint (summary/skills/experience/
+                # etc., see _resume_match_fingerprint). A save that only
+                # touches organizational metadata (Department, Location,
+                # contact info) can't move any match score at all, so
+                # triggering 3 sequential real AI calls for it was pure waste
+                # — confirmed live: this was the exact cause of "editing a
+                # profile got slow," since those calls are genuine local CPU
+                # LLM inference (the GPU is unreachable from this network —
+                # see _GPU_FAILURE_COOLDOWN) and visibly starve every other
+                # request on the same machine, including the very next page
+                # load (profile_detail) Save redirects to.
+                _title_changed = _prev_title != merged.get("title")
+                _content_changed = _prev_fingerprint != _resume_match_fingerprint(merged)
+                if _title_changed or _content_changed:
+                    try:
+                        jds_for_ranking = conn.execute(
+                            "SELECT * FROM job_description WHERE position_status = %s",
+                            (DEFAULT_POSITION_STATUS,),
+                        ).fetchall()
+                        if _title_changed:
+                            logger.info(
+                                f"Role/Group changed for resume={resume_id}: "
+                                f"'{_prev_title}' -> '{merged.get('title')}' — "
+                                f"re-running matching engine against {len(jds_for_ranking)} open JD(s)"
+                            )
+                        top_jd_ids = _top_n_jd_ids_by_estimate(merged, jds_for_ranking, n=3)
                         logger.info(
-                            f"Role/Group changed for resume={resume_id}: "
-                            f"'{_prev_title}' -> '{merged.get('title')}' — "
-                            f"re-running matching engine against {len(jds_for_ranking)} open JD(s)"
+                            f"Matching engine re-run for resume={resume_id} (title='{merged.get('title')}') "
+                            f"-> new top-3 candidate JD ids={top_jd_ids}"
                         )
-                    top_jd_ids = _top_n_jd_ids_by_estimate(merged, jds_for_ranking, n=3)
-                    logger.info(
-                        f"Matching engine re-run for resume={resume_id} (title='{merged.get('title')}') "
-                        f"-> new top-3 candidate JD ids={top_jd_ids}"
-                    )
-                    trigger_background_ai_assessment(resume_id, top_jd_ids)
-                except Exception:
-                    logger.exception("Failed to trigger background AI assessment")
+                        trigger_background_ai_assessment(resume_id, top_jd_ids)
+                    except Exception:
+                        logger.exception("Failed to trigger background AI assessment")
 
                 log_audit("Resume Profiles", "Edit", record_id=resume_id, record_label=merged.get("full_name"))
                 if merged.get("requirement_id"):
@@ -8909,49 +8975,33 @@ def _build_match_detail_story(resume_dict, jd_dict, sc, rank=None):
     story.append(sb_tbl)
     story.append(Spacer(1, 0.12 * inch))
 
-    # ── Matched / Missing skills — two-column ─────────────────────────────────
+    # ── Matched / Missing skills ──────────────────────────────────────────────
+    # One stacked grid per section (via _pdf_skill_tags, the same proven
+    # multi-row-table helper already used for Strong/Weak Areas below) rather
+    # than the previous single-row, two-column Table whose entire skill list
+    # sat inside one undivided cell. A real-world resume/JD pair can have
+    # many matched/missing skills, some of them full phrases rather than
+    # short tags — once that one cell's total height exceeded a single page,
+    # reportlab couldn't split it (a Table only splits along row boundaries,
+    # not within one row's cell), so SimpleDocTemplate raised LayoutError the
+    # moment the content was too tall even for a fresh page. A multi-row grid
+    # has no such limit: Platypus paginates between rows correctly no matter
+    # how long the list runs.
     matched  = sc.get('matched_skills', [])
     missing  = sc.get('missing_skills', [])
 
-    def _skill_list_cell(skills, tick, color, bg):
-        rows = [Paragraph(f'<b>{tick}  {s}</b>',
-                           ParagraphStyle('_SI', fontSize=8.5, textColor=color,
-                                           spaceAfter=2, leading=13))
-                for s in skills]
-        if not rows:
-            rows = [Paragraph('None' if tick == '✗' else 'All matched!',
-                               ParagraphStyle('_SIN', fontSize=8.5, textColor=color))]
-        return rows
+    def _skill_section(title, skills, color, bg):
+        story.append(Paragraph(
+            title,
+            ParagraphStyle('_SH', fontSize=10, fontName='Helvetica-Bold',
+                            textColor=color, spaceAfter=5)))
+        tags = _pdf_skill_tags(skills, bg, color, cols=2, col_w=3.35)
+        story.append(tags if tags else Paragraph(
+            'None', ParagraphStyle('_SIN', fontSize=8.5, textColor=color)))
 
-    left_hdr   = Paragraph(
-        f'Matched Skills ({sc.get("matched_count", 0)})',
-        ParagraphStyle('_MH', fontSize=10, fontName='Helvetica-Bold',
-                        textColor=C_GREEN, spaceAfter=5))
-    right_hdr  = Paragraph(
-        f'Missing / Gap Skills ({sc.get("missing_count", 0)})',
-        ParagraphStyle('_GH', fontSize=10, fontName='Helvetica-Bold',
-                        textColor=C_RED, spaceAfter=5))
-
-    left_items  = _skill_list_cell(matched, '✓', C_GREEN, C_GREEN_BG)
-    right_items = _skill_list_cell(missing, '✗', C_RED,   C_RED_BG)
-
-    skills_tbl = Table(
-        [[[left_hdr]  + left_items,
-          [right_hdr] + right_items]],
-        colWidths=[3.35 * inch, 3.35 * inch]
-    )
-    skills_tbl.setStyle(TableStyle([
-        ('VALIGN',       (0, 0), (-1, -1), 'TOP'),
-        ('BACKGROUND',   (0, 0), (0,  -1), HexColor('#f0fdf4')),
-        ('BACKGROUND',   (1, 0), (1,  -1), HexColor('#fff5f5')),
-        ('BOX',          (0, 0), (0,  -1), 0.5, C_GREEN),
-        ('BOX',          (1, 0), (1,  -1), 0.5, C_RED),
-        ('LEFTPADDING',  (0, 0), (-1, -1), 10),
-        ('RIGHTPADDING', (0, 0), (-1, -1), 10),
-        ('TOPPADDING',   (0, 0), (-1, -1), 10),
-        ('BOTTOMPADDING',(0, 0), (-1, -1), 10),
-    ]))
-    story.append(skills_tbl)
+    _skill_section(f'Matched Skills ({sc.get("matched_count", 0)})', matched, C_GREEN, C_GREEN_BG)
+    story.append(Spacer(1, 0.1 * inch))
+    _skill_section(f'Missing / Gap Skills ({sc.get("missing_count", 0)})', missing, C_RED, C_RED_BG)
     story.append(Spacer(1, 0.1 * inch))
 
     # ── Strong Areas ─────────────────────────────────────────────────────────
@@ -10139,7 +10189,14 @@ def _years_to_bucket(years):
 _EXP_DATE_TOKEN_RE = re.compile(
     r'\b(?:JAN(?:UARY)?|FEB(?:RUARY)?|MAR(?:CH)?|APR(?:IL)?|MAY|JUN(?:E)?|'
     r'JUL(?:Y)?|AUG(?:UST)?|SEP(?:TEMBER)?|OCT(?:OBER)?|NOV(?:EMBER)?|DEC(?:EMBER)?)'
-    r'\.?\s+(\d{4})\b'
+    # Separator between month name and year is deliberately loose — real
+    # resumes (esp. after DOCX/PDF text extraction) show up as "Aug 2021",
+    # "Dec. 2020", or with the apostrophe before a 2-digit year extracted as
+    # a stray backtick glued straight to the digits with no space at all,
+    # e.g. "October`2023" (seen live on an uploaded resume that otherwise
+    # had no other date in the whole document, so a strict \s+ requirement
+    # here silently zeroed out this resume's only computable date pair).
+    r"[.\s'‘’`,]*(\d{4})\b"
     r'|\b\d{1,2}/(\d{4})\b',
     re.I,
 )
@@ -10151,18 +10208,25 @@ def _estimate_years_from_dates(text):
     estimate total experience from the earliest job-start year through the
     latest end year (or the current year, if any entry says "Present" /
     "Current" / etc.) found in the employment date ranges themselves —
-    e.g. "2/2018 — Present", "6/2013 – 4/2017". Returns None when there
-    aren't at least two distinct dated years to span.
+    e.g. "2/2018 — Present", "6/2013 – 4/2017". Returns None when there's
+    not enough dated information to compute a span from.
+
+    A resume describing a single, ongoing role ("Aug 2021 - Present", no
+    other employer/date mentioned anywhere) legitimately yields only one
+    found year — previously treated the same as "no usable dates at all"
+    and left blank, even though "since 2021, still ongoing" is exactly as
+    computable as a two-date range once "Present" resolves to this year.
     """
     years_found = [
         int(m.group(1) or m.group(2))
         for m in _EXP_DATE_TOKEN_RE.finditer(text)
     ]
-    if len(years_found) < 2:
+    has_present = bool(_EXP_PRESENT_RE.search(text))
+    if not years_found or (len(years_found) < 2 and not has_present):
         return None
+    from datetime import datetime as _dt
     earliest, latest = min(years_found), max(years_found)
-    if _EXP_PRESENT_RE.search(text):
-        from datetime import datetime as _dt
+    if has_present:
         latest = max(latest, _dt.now().year)
     span = latest - earliest
     return float(span) if 0 < span <= 50 else None
@@ -10680,7 +10744,7 @@ def dashboard():
         recent_interviews = conn.execute(
             """
             SELECT i.id, i.position, i.interviewer, i.interviewer_email,
-                   i.interview_date, i.interview_time, i.status,
+                   i.interview_date, i.interview_time, i.duration_minutes, i.status,
                    i.teams_meeting_id, i.teams_join_url, i.invite_status,
                    r.id AS resume_id, r.full_name,
                    r.requirement_id, req.requirement_code
@@ -10724,23 +10788,7 @@ def dashboard():
         # linked candidates' Candidate Details interview status (see
         # _requirement_pipeline_counts), computed here for all 6 rows in one
         # query rather than one extra round trip per row.
-        top_requirements = conn.execute(
-            """
-            SELECT r.id, r.requirement_code, r.requirement_name, r.client, r.division,
-                   r.num_requirement, r.status, r.onsite_offshore,
-                   COUNT(DISTINCT res.id) FILTER (WHERE res.interview_status IN %(shared)s) AS profiles_shared,
-                   COUNT(DISTINCT ivs.resume_id) FILTER (WHERE ivs.status = 'Completed') AS interviewed,
-                   COUNT(DISTINCT res.id) FILTER (WHERE res.interview_status IN %(offered)s) AS offered
-            FROM requirement r
-            LEFT JOIN resume res ON res.requirement_id = r.id
-            LEFT JOIN interview_schedule ivs ON ivs.resume_id = res.id
-            WHERE r.status = 'Open' AND r.created_at >= NOW() - INTERVAL '3 months'
-            GROUP BY r.id
-            ORDER BY r.created_at DESC
-            LIMIT 6
-            """,
-            {"shared": PROFILE_SHARED_OR_LATER_STATUSES, "offered": OFFER_RELEASED_OR_LATER_STATUSES},
-        ).fetchall()
+        top_requirements = _top_open_requirements(conn)
 
         all_candidates_min = conn.execute(
             """
@@ -10749,6 +10797,21 @@ def dashboard():
             FROM resume r
             LEFT JOIN requirement req ON req.id = r.requirement_id
             ORDER BY r.full_name
+            """
+        ).fetchall()
+
+        # Interviews recruiters scheduled directly in their own Google
+        # Calendar rather than through this app's own Schedule Interview
+        # flow (see _external_calendar_sync_worker_pass) — merged onto the
+        # same calendar widget below, same 3-month window as everything
+        # else on this dashboard.
+        ensure_external_interview_events_table(conn)
+        external_cal_rows = conn.execute(
+            """
+            SELECT start_at, candidate_label, title, recruiter_emails
+            FROM external_interview_event
+            WHERE start_at >= NOW() - INTERVAL '3 months'
+            ORDER BY start_at
             """
         ).fetchall()
 
@@ -10802,9 +10865,21 @@ def dashboard():
             "position": r["position"] or "—",
             "interviewer": r["interviewer"] or "—",
             "status": r["status"] or "Scheduled",
+            "source": "app",
         }
         for r in calendar_interviews
     ]
+    calendar_events.extend(
+        {
+            "date": (r["start_at"] + INTERVIEW_TIME_ZONE_OFFSET).strftime("%Y-%m-%d"),
+            "candidate": r["candidate_label"] or r["title"] or "—",
+            "position": "—",
+            "interviewer": r["recruiter_emails"] or "—",
+            "status": "External",
+            "source": "google_calendar",
+        }
+        for r in external_cal_rows
+    )
 
     return render_template(
         "dashboard.html",
@@ -10828,6 +10903,7 @@ def dashboard():
         recent_interviews=list(recent_interviews),
         calendar_events=calendar_events,
         top_requirements=list(top_requirements),
+        onsite_offshore_labels=ONSITE_OFFSHORE_DISPLAY_LABELS,
         requirement_profile_counts=list(requirement_profile_counts),
         all_candidates=list(all_candidates_min),
         interview_schedule_statuses=INTERVIEW_SCHEDULE_STATUSES,
@@ -11018,6 +11094,27 @@ def _parse_and_insert_resume(p, role_group, department, requirement_id, jd_id, j
         parsed_data = _parse_pdf_quick(p)
     else:
         parsed_data = parse_resume_text(extract_resume_text(p, ext))
+
+    # The one AI call bulk upload still makes: identity fields (location
+    # above all — confirmed live missing on resumes whose address sits
+    # outside the regex-only header scan, e.g. a 2-column PDF layout that
+    # interleaves a sidebar contact block into the main text, or a town name
+    # not in the hardcoded city/state list — see _ollama_identity_extract).
+    # Deliberately NOT the full parse_resume_with_llm_text path (used by
+    # single-profile "Add Profile"): that re-parses summary/experience/
+    # skills too, which is exactly the per-file latency the comment above
+    # restores bulk upload's speed by skipping. This call is short (a 1800-
+    # char prompt, ~150 output tokens) and only runs for the fields still
+    # actually blank after the fast pass — usually none for most resumes —
+    # so the worst case across one 10-file batch stays bounded.
+    _missing_id_fields = [f for f in _IDENTITY_FIELDS if not parsed_data.get(f)]
+    if _missing_id_fields:
+        try:
+            _id_fill = _ollama_identity_extract(extract_resume_text(p, ext), _missing_id_fields)
+            for _f, _v in _id_fill.items():
+                parsed_data[_f] = _v
+        except Exception as e:
+            logger.warning(f"Bulk upload identity AI fallback failed for {p.name}: {e}")
 
     form_data = {k: '' for k in [
         'full_name', 'title', 'email', 'phone', 'linkedin', 'location', 'summary',
@@ -14808,11 +14905,18 @@ def _generate_interview_questions_for_category(jd_text, category, count):
         '"key_points": [<string>, ...up to 6], "difficulty": <"Easy"|"Medium"|"High">}, '
         f"... {count} items total]}}"
     )
-    # Each call is capped at 5 questions (see _INTERVIEW_QUESTION_BATCHES) —
-    # 1000 covers question + a several-sentence answer + up to 6 short
-    # bullets, x5, with headroom; 180s timeout comfortably fits a 5-question
-    # batch on CPU-only Ollama per live testing.
-    raw = _ollama_chat(prompt, as_json=True, num_predict=1000, num_ctx=8192, timeout=180)
+    # Each call is capped at 5 questions (see _INTERVIEW_QUESTION_BATCHES).
+    # 1000 was tuned against the local CPU model (phi4-mini, terse by
+    # default) and comfortably covered 5 questions there — but the
+    # GPU-hosted model (Qwen3.8-27B, far more verbose per answer) was
+    # confirmed live hitting this cap mid-answer on every single call,
+    # producing truncated/invalid JSON that _gpu_chat can't parse. Every
+    # category was silently falling back to the slow local model as a
+    # result — the GPU path never actually succeeded even when the GPU
+    # itself was reachable, which is what made generation take minutes
+    # instead of the ~15s/call the GPU is capable of. 2200 gives the longer
+    # model's answers + key_points room to finish within one response.
+    raw = _ollama_chat(prompt, as_json=True, num_predict=2200, num_ctx=8192, timeout=180)
     return _coerce_interview_questions(raw, category)
 
 
@@ -15166,6 +15270,31 @@ def _requirement_pipeline_counts(conn, req_id):
     ).fetchone()
     return dict(row) if row else {"profiles_shared": 0, "interviewed": 0, "offered": 0}
 
+
+def _top_open_requirements(conn):
+    """The same 6 rows the dashboard's "Top Open Requirements" card shows —
+    factored out so the consolidated PDF export (requirement_top_open_report_pdf)
+    reports on exactly what's on screen, not a separately-computed list that
+    could silently drift from it.
+    """
+    return conn.execute(
+        """
+        SELECT r.id, r.requirement_code, r.requirement_name, r.client, r.division,
+               r.num_requirement, r.status, r.onsite_offshore, r.location,
+               COUNT(DISTINCT res.id) FILTER (WHERE res.interview_status IN %(shared)s) AS profiles_shared,
+               COUNT(DISTINCT ivs.resume_id) FILTER (WHERE ivs.status = 'Completed') AS interviewed,
+               COUNT(DISTINCT res.id) FILTER (WHERE res.interview_status IN %(offered)s) AS offered
+        FROM requirement r
+        LEFT JOIN resume res ON res.requirement_id = r.id
+        LEFT JOIN interview_schedule ivs ON ivs.resume_id = res.id
+        WHERE r.status = 'Open' AND r.created_at >= NOW() - INTERVAL '3 months'
+        GROUP BY r.id
+        ORDER BY r.created_at DESC
+        LIMIT 6
+        """,
+        {"shared": PROFILE_SHARED_OR_LATER_STATUSES, "offered": OFFER_RELEASED_OR_LATER_STATUSES},
+    ).fetchall()
+
 # A separate, explicit follow-up ask: two post-join onboarding steps, shown as
 # their own "Onboarding Progress" group within the same Interview Status
 # dropdown rather than mixed into the flat list above — kept as a distinct
@@ -15334,7 +15463,13 @@ def ensure_requirement_table(conn):
 
 
 ONSITE_OFFSHORE_OPTIONS = ["Onsite", "Offshore", "Hybrid"]
+# Display-only remap for the "Mode of Work" dropdown (the Onsite/Offshore
+# field's new label) — "Onsite" keeps its original stored value so existing
+# rows and any other code comparing against that literal string are
+# unaffected; only the user-facing option text changes to "Work from office".
+ONSITE_OFFSHORE_DISPLAY_LABELS = {"Onsite": "Work from office"}
 PRIORITY_LEVELS = ["Low", "Medium", "High", "Critical"]
+REQUIREMENT_LOCATION_OPTIONS = ["India", "US", "Canada", "UAE"]
 
 # Shared practice-area list used by the Requirement form's "Division/Group"
 # dropdown and the Bulk Upload "Role/Division" picker — one list for both so
@@ -15359,6 +15494,16 @@ def _ensure_onsite_offshore_col():
         with db_conn() as conn:
             conn.execute(
                 "ALTER TABLE requirement ADD COLUMN IF NOT EXISTS onsite_offshore TEXT DEFAULT ''"
+            )
+    except Exception:
+        pass
+
+
+def _ensure_requirement_location_col():
+    try:
+        with db_conn() as conn:
+            conn.execute(
+                "ALTER TABLE requirement ADD COLUMN IF NOT EXISTS location TEXT DEFAULT ''"
             )
     except Exception:
         pass
@@ -15397,6 +15542,7 @@ def _ensure_requirement_jd_col():
 
 _migrate_requirement_status_filled_to_fulfilled()
 _ensure_onsite_offshore_col()
+_ensure_requirement_location_col()
 _ensure_requirement_jd_col()
 _ensure_requirement_recruiter_priority_cols()
 _ensure_requirement_link_cols()
@@ -15434,6 +15580,18 @@ def ensure_interview_schedule_table(conn):
     conn.execute("ALTER TABLE interview_schedule ADD COLUMN IF NOT EXISTS teams_join_url TEXT DEFAULT ''")
     conn.execute("ALTER TABLE interview_schedule ADD COLUMN IF NOT EXISTS invite_status TEXT DEFAULT 'Not Sent'")
     conn.execute("ALTER TABLE interview_schedule ADD COLUMN IF NOT EXISTS invite_sent_timestamp TIMESTAMPTZ")
+    # How long the interview itself runs — previously hardcoded to 1 hour for
+    # every interview's Teams meeting/calendar invite; now editable per
+    # interview (see ALLOWED_INTERVIEW_DURATIONS_MIN). Default 60 keeps every
+    # interview scheduled before this column existed behaving exactly as before.
+    conn.execute("ALTER TABLE interview_schedule ADD COLUMN IF NOT EXISTS duration_minutes INTEGER DEFAULT 60")
+    # Who scheduled it (for the 15-minute-before reminder email — the
+    # recruiter isn't a Teams/calendar attendee, so they get no reminder from
+    # Outlook itself the way the candidate/interviewer(s) do) and whether that
+    # reminder has already gone out (so the background worker's periodic scan
+    # — see _interview_background_worker — never re-sends it on a later pass).
+    conn.execute("ALTER TABLE interview_schedule ADD COLUMN IF NOT EXISTS scheduled_by_user_id INTEGER REFERENCES app_user(id)")
+    conn.execute("ALTER TABLE interview_schedule ADD COLUMN IF NOT EXISTS reminder_sent BOOLEAN NOT NULL DEFAULT FALSE")
 
 
 # Child table of job_description — one row per generated/hand-added interview
@@ -15515,6 +15673,11 @@ def ensure_interview_transcripts_table(conn):
         )
         """
     )
+    # 'manual' (recruiter-uploaded .docx/.txt) vs 'teams_auto' (fetched
+    # automatically from the Teams meeting's own recording/transcription —
+    # see _try_auto_fetch_teams_transcript); purely informational, doesn't
+    # change how a row is displayed/analyzed.
+    conn.execute("ALTER TABLE interview_transcripts ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT 'manual'")
 
 
 def _extract_transcript_text(path, ext):
@@ -15526,6 +15689,36 @@ def _extract_transcript_text(path, ext):
     if ext == "docx":
         return extract_text_from_docx(path)
     return Path(path).read_text(encoding="utf-8", errors="replace")
+
+
+def _transcript_candidate_mismatch(candidate_full_name, filename, transcript_text):
+    """Best-effort sanity check that an uploaded transcript is plausibly for
+    the candidate it's being attached to — confirmed live: a recruiter
+    uploaded one candidate's transcript (filename and content both naming a
+    different person) onto an unrelated candidate's profile, and nothing
+    caught it before the AI fitment check ran and showed a result anyway.
+
+    Checks whether ANY of the candidate's own name tokens (first/last name;
+    short tokens like initials are ignored as too likely to false-match)
+    appear anywhere in the filename or transcript content. Only flags a
+    mismatch when NONE of them appear at all — this is deliberately the
+    weakest-possible trigger condition (not "a different name is present",
+    which would need real NLP to do reliably) specifically to minimize
+    false positives: a correctly-matched transcript that simply never
+    states the candidate's name in free-form interview dialogue is a real
+    possibility this must not block, whereas one whose filename follows this
+    org's own "<round>_<role>_<candidate name>.docx" convention (seen live)
+    and names someone else entirely is a strong, reliable signal of a wrong
+    upload.
+    """
+    name = (candidate_full_name or "").strip().lower()
+    if not name:
+        return False
+    tokens = [t for t in re.split(r"\s+", name) if len(t) > 2]
+    if not tokens:
+        return False
+    haystack = f"{filename}\n{transcript_text}".lower()
+    return not any(re.search(r"\b" + re.escape(t) + r"\b", haystack) for t in tokens)
 
 
 def _coerce_fitment_result(raw):
@@ -15696,6 +15889,16 @@ def upload_interview_transcript(resume_id):
         if not transcript_text.strip():
             dest.unlink(missing_ok=True)
             flash("The uploaded transcript appears to be empty.", "error")
+            return redirect(url_for("profile_detail", resume_id=resume_id))
+
+        if _transcript_candidate_mismatch(resume["full_name"], original_name, transcript_text):
+            dest.unlink(missing_ok=True)
+            flash(
+                f'This file doesn\'t appear to mention "{resume["full_name"]}" anywhere in its '
+                f"filename or content — it may be the wrong transcript for this candidate. "
+                f"Please double-check the file and upload again.",
+                "error",
+            )
             return redirect(url_for("profile_detail", resume_id=resume_id))
 
         new_row = conn.execute(
@@ -15899,9 +16102,11 @@ def requirement_add():
         abort(403)
     if request.method == "POST":
         data = {k: request.form.get(k, "").strip() for k in
-                ["requirement_name", "client", "division", "status", "onsite_offshore", "priority"]}
+                ["requirement_name", "client", "division", "status", "onsite_offshore", "priority", "location"]}
         if data["priority"] not in PRIORITY_LEVELS:
             data["priority"] = "Medium"
+        if data["location"] not in REQUIREMENT_LOCATION_OPTIONS:
+            data["location"] = ""
         # Profiles Shared / Interviewed / Offered are no longer entered here —
         # they're live-computed from linked candidates (see
         # _requirement_pipeline_counts) — so only num_requirement is still a
@@ -15920,7 +16125,9 @@ def requirement_add():
                 flash(jd_error, "error")
                 return render_template(
                     "requirement_form.html", requirement=None, statuses=REQUIREMENT_STATUSES,
-                    onsite_offshore_options=ONSITE_OFFSHORE_OPTIONS, priority_levels=PRIORITY_LEVELS,
+                    onsite_offshore_options=ONSITE_OFFSHORE_OPTIONS,
+                    onsite_offshore_labels=ONSITE_OFFSHORE_DISPLAY_LABELS,
+                    location_options=REQUIREMENT_LOCATION_OPTIONS, priority_levels=PRIORITY_LEVELS,
                     jd_options=_jd_options_for_requirement(conn), recruiter_options=_recruiter_options(conn),
                     division_options=DIVISION_GROUP_OPTIONS,
                 ), 400
@@ -15934,11 +16141,11 @@ def requirement_add():
                 """
                 INSERT INTO requirement
                     (requirement_code, requirement_name, client, division, num_requirement,
-                     status, onsite_offshore, jd_id, assigned_recruiter_id, priority)
+                     status, onsite_offshore, location, jd_id, assigned_recruiter_id, priority)
                 VALUES
                     ('', %(requirement_name)s, %(client)s, %(division)s,
                      %(num_requirement)s, %(status)s,
-                     %(onsite_offshore)s, %(jd_id)s, %(assigned_recruiter_id)s, %(priority)s)
+                     %(onsite_offshore)s, %(location)s, %(jd_id)s, %(assigned_recruiter_id)s, %(priority)s)
                 RETURNING id
                 """,
                 data,
@@ -15955,6 +16162,8 @@ def requirement_add():
         recruiter_options = _recruiter_options(conn)
     return render_template("requirement_form.html", requirement=None,
                             statuses=REQUIREMENT_STATUSES, onsite_offshore_options=ONSITE_OFFSHORE_OPTIONS,
+                            onsite_offshore_labels=ONSITE_OFFSHORE_DISPLAY_LABELS,
+                            location_options=REQUIREMENT_LOCATION_OPTIONS,
                             jd_options=jd_options, recruiter_options=recruiter_options,
                             priority_levels=PRIORITY_LEVELS, division_options=DIVISION_GROUP_OPTIONS)
 
@@ -15990,9 +16199,11 @@ def requirement_edit(req_id):
         ensure_jd_table(conn)
         if request.method == "POST":
             data = {k: request.form.get(k, "").strip() for k in
-                    ["requirement_name", "client", "division", "status", "onsite_offshore", "priority"]}
+                    ["requirement_name", "client", "division", "status", "onsite_offshore", "priority", "location"]}
             if data["priority"] not in PRIORITY_LEVELS:
                 data["priority"] = "Medium"
+            if data["location"] not in REQUIREMENT_LOCATION_OPTIONS:
+                data["location"] = ""
             # Profiles Shared / Interviewed / Offered are no longer entered
             # here — see _requirement_pipeline_counts — only num_requirement
             # is still a free-typed number on this form.
@@ -16012,6 +16223,8 @@ def requirement_edit(req_id):
                 return render_template(
                     "requirement_form.html", requirement=existing,
                     statuses=REQUIREMENT_STATUSES, onsite_offshore_options=ONSITE_OFFSHORE_OPTIONS,
+                    onsite_offshore_labels=ONSITE_OFFSHORE_DISPLAY_LABELS,
+                    location_options=REQUIREMENT_LOCATION_OPTIONS,
                     jd_options=_jd_options_for_requirement(conn, existing["jd_id"] if existing else None),
                     recruiter_options=_recruiter_options(conn), priority_levels=PRIORITY_LEVELS,
                     division_options=DIVISION_GROUP_OPTIONS,
@@ -16027,7 +16240,7 @@ def requirement_edit(req_id):
                 UPDATE requirement SET
                     requirement_name=%(requirement_name)s,
                     client=%(client)s, division=%(division)s, num_requirement=%(num_requirement)s,
-                    status=%(status)s, onsite_offshore=%(onsite_offshore)s,
+                    status=%(status)s, onsite_offshore=%(onsite_offshore)s, location=%(location)s,
                     jd_id=%(jd_id)s, assigned_recruiter_id=%(assigned_recruiter_id)s, priority=%(priority)s,
                     updated_at=NOW()
                 WHERE id=%(id)s
@@ -16048,8 +16261,200 @@ def requirement_edit(req_id):
         recruiter_options = _recruiter_options(conn)
     return render_template("requirement_form.html", requirement=requirement,
                             statuses=REQUIREMENT_STATUSES, onsite_offshore_options=ONSITE_OFFSHORE_OPTIONS,
+                            onsite_offshore_labels=ONSITE_OFFSHORE_DISPLAY_LABELS,
+                            location_options=REQUIREMENT_LOCATION_OPTIONS,
                             jd_options=jd_options, recruiter_options=recruiter_options,
                             priority_levels=PRIORITY_LEVELS, division_options=DIVISION_GROUP_OPTIONS)
+
+
+@app.route("/requirement/<int:req_id>/report-pdf")
+def requirement_report_pdf(req_id):
+    """One-page PDF snapshot of a single requirement — client/location/mode
+    of work plus its live pipeline counts — for recruiters/clients who want
+    a shareable status report without logging into the app."""
+    if not _require_permission("view_requirement", write=False):
+        abort(403)
+    with db_conn() as conn:
+        ensure_requirement_table(conn)
+        req = conn.execute("SELECT * FROM requirement WHERE id = %s", (req_id,)).fetchone()
+        if not req:
+            return "Requirement not found", 404
+        req = dict(req)
+        req.update(_requirement_pipeline_counts(conn, req_id))
+
+        recruiter_name = "— Unassigned —"
+        if req.get("assigned_recruiter_id"):
+            r = conn.execute(
+                "SELECT full_name, username FROM app_user WHERE id = %s", (req["assigned_recruiter_id"],)
+            ).fetchone()
+            if r:
+                recruiter_name = r["full_name"] or r["username"]
+
+        jd_title = "— None —"
+        if req.get("jd_id"):
+            jd = conn.execute("SELECT title FROM job_description WHERE id = %s", (req["jd_id"],)).fetchone()
+            if jd:
+                jd_title = jd["title"]
+
+    C_NAVY = HexColor('#1e293b')
+    C_GRAY = HexColor('#64748b')
+    C_BORDER = HexColor('#e2e8f0')
+    C_LIGHT = HexColor('#f8fafc')
+
+    buffer = BytesIO()
+    doc = SimpleDocTemplate(
+        buffer, pagesize=letter,
+        topMargin=0.6 * inch, bottomMargin=0.6 * inch,
+        leftMargin=0.75 * inch, rightMargin=0.75 * inch,
+    )
+    story = []
+
+    hdr_tbl = Table(
+        [[Paragraph('REQUIREMENT REPORT',
+                    ParagraphStyle('_RH', fontSize=9, textColor=RL_WHITE,
+                                   fontName='Helvetica-Bold', alignment=TA_CENTER))]],
+        colWidths=[7.0 * inch], rowHeights=[24],
+    )
+    hdr_tbl.setStyle(TableStyle([
+        ('BACKGROUND', (0, 0), (-1, -1), C_NAVY),
+        ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+    ]))
+    story.append(hdr_tbl)
+    story.append(Spacer(1, 0.2 * inch))
+
+    story.append(Paragraph(
+        req.get('requirement_name') or '',
+        ParagraphStyle('_RN', fontSize=18, fontName='Helvetica-Bold', textColor=C_NAVY, spaceAfter=4),
+    ))
+    story.append(Paragraph(
+        req.get('requirement_code') or '',
+        ParagraphStyle('_RC', fontSize=10, textColor=C_GRAY, spaceAfter=14),
+    ))
+
+    mode_of_work = ONSITE_OFFSHORE_DISPLAY_LABELS.get(req.get('onsite_offshore') or '', req.get('onsite_offshore') or '—')
+    rows = [
+        ['Client', req.get('client') or '—', 'Division/Group', req.get('division') or '—'],
+        ['Location', req.get('location') or '—', 'Mode of Work', mode_of_work or '—'],
+        ['Position Status', req.get('status') or '—', 'Priority', req.get('priority') or '—'],
+        ['# of Requirement', str(req.get('num_requirement') or 0), 'Assigned Recruiter', recruiter_name],
+        ['No. of Candidates', str(req.get('profiles_shared') or 0), 'Interviewed', str(req.get('interviewed') or 0)],
+        ['Offered', str(req.get('offered') or 0), 'Linked Job Description', jd_title],
+    ]
+    info_tbl = Table(rows, colWidths=[1.6 * inch, 1.9 * inch, 1.6 * inch, 1.9 * inch])
+    info_tbl.setStyle(TableStyle([
+        ('FONTNAME', (0, 0), (0, -1), 'Helvetica-Bold'),
+        ('FONTNAME', (2, 0), (2, -1), 'Helvetica-Bold'),
+        ('TEXTCOLOR', (0, 0), (0, -1), C_GRAY),
+        ('TEXTCOLOR', (2, 0), (2, -1), C_GRAY),
+        ('FONTSIZE', (0, 0), (-1, -1), 9.5),
+        ('ROWBACKGROUNDS', (0, 0), (-1, -1), [C_LIGHT, RL_WHITE]),
+        ('GRID', (0, 0), (-1, -1), 0.5, C_BORDER),
+        ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+        ('TOPPADDING', (0, 0), (-1, -1), 7),
+        ('BOTTOMPADDING', (0, 0), (-1, -1), 7),
+        ('LEFTPADDING', (0, 0), (-1, -1), 8),
+    ]))
+    story.append(info_tbl)
+
+    story.append(Spacer(1, 0.3 * inch))
+    story.append(_pdf_hr())
+    story.append(Paragraph(
+        'Generated by TalentEdge AI',
+        ParagraphStyle('_Ft', fontSize=7.5, textColor=C_GRAY, alignment=TA_CENTER, spaceBefore=6),
+    ))
+
+    doc.build(story)
+    buffer.seek(0)
+    log_audit("Requirements", "Export Report PDF", record_id=req_id, record_label=req.get('requirement_name'))
+    fname = (req.get('requirement_code') or f'requirement-{req_id}').replace(' ', '_')
+    return send_file(
+        buffer, as_attachment=True, download_name=f"{fname}-report.pdf", mimetype="application/pdf",
+    )
+
+
+@app.route("/requirements/top-open/report-pdf")
+def requirement_top_open_report_pdf():
+    """One consolidated PDF for the whole dashboard "Top Open Requirements"
+    card — one row per requirement, same columns shown on screen — rather
+    than a separate download per requirement."""
+    if not _require_permission("view_requirement", write=False):
+        abort(403)
+    with db_conn() as conn:
+        ensure_requirement_table(conn)
+        rows = _top_open_requirements(conn)
+
+    C_NAVY = HexColor('#1e293b')
+    C_BORDER = HexColor('#e2e8f0')
+    C_LIGHT = HexColor('#f8fafc')
+
+    buffer = BytesIO()
+    doc = SimpleDocTemplate(
+        buffer, pagesize=letter,
+        topMargin=0.6 * inch, bottomMargin=0.6 * inch,
+        leftMargin=0.6 * inch, rightMargin=0.6 * inch,
+    )
+    story = []
+
+    hdr_tbl = Table(
+        [[Paragraph('TOP OPEN REQUIREMENTS REPORT',
+                    ParagraphStyle('_TH', fontSize=9, textColor=RL_WHITE,
+                                   fontName='Helvetica-Bold', alignment=TA_CENTER))]],
+        colWidths=[7.3 * inch], rowHeights=[24],
+    )
+    hdr_tbl.setStyle(TableStyle([
+        ('BACKGROUND', (0, 0), (-1, -1), C_NAVY),
+        ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+    ]))
+    story.append(hdr_tbl)
+    story.append(Spacer(1, 0.2 * inch))
+
+    cell_style = ParagraphStyle('_Cell', fontSize=8.5, leading=11)
+    head = ['Requirement', 'Client / Division', 'No. of\nCandidates', 'Location',
+            'Mode of\nWork', 'Interviewed', 'Offered']
+    table_rows = [head]
+    for r in rows:
+        r = dict(r)
+        client_div = (r.get('client') or '—') + (f" / {r['division']}" if r.get('division') else '')
+        mode = ONSITE_OFFSHORE_DISPLAY_LABELS.get(r.get('onsite_offshore') or '', r.get('onsite_offshore') or '—')
+        table_rows.append([
+            Paragraph(r.get('requirement_name') or '', cell_style),
+            Paragraph(client_div, cell_style),
+            str(r.get('profiles_shared') or 0),
+            r.get('location') or '—',
+            mode or '—',
+            str(r.get('interviewed') or 0),
+            str(r.get('offered') or 0),
+        ])
+
+    tbl = Table(table_rows, colWidths=[1.6 * inch, 1.7 * inch, 0.8 * inch, 0.8 * inch, 0.9 * inch, 0.75 * inch, 0.75 * inch])
+    tbl.setStyle(TableStyle([
+        ('BACKGROUND', (0, 0), (-1, 0), C_NAVY),
+        ('TEXTCOLOR', (0, 0), (-1, 0), RL_WHITE),
+        ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
+        ('FONTSIZE', (0, 0), (-1, -1), 8.5),
+        ('ROWBACKGROUNDS', (0, 1), (-1, -1), [C_LIGHT, RL_WHITE]),
+        ('GRID', (0, 0), (-1, -1), 0.5, C_BORDER),
+        ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+        ('ALIGN', (2, 0), (-1, -1), 'CENTER'),
+        ('TOPPADDING', (0, 0), (-1, -1), 6),
+        ('BOTTOMPADDING', (0, 0), (-1, -1), 6),
+        ('LEFTPADDING', (0, 0), (-1, -1), 6),
+    ]))
+    story.append(tbl)
+
+    story.append(Spacer(1, 0.3 * inch))
+    story.append(_pdf_hr())
+    story.append(Paragraph(
+        'Generated by TalentEdge AI',
+        ParagraphStyle('_Ft', fontSize=7.5, textColor=HexColor('#64748b'), alignment=TA_CENTER, spaceBefore=6),
+    ))
+
+    doc.build(story)
+    buffer.seek(0)
+    log_audit("Requirements", "Export Top Open Requirements PDF", details=f"{len(rows)} requirement(s)")
+    return send_file(
+        buffer, as_attachment=True, download_name="top-open-requirements-report.pdf", mimetype="application/pdf",
+    )
 
 
 @app.route("/requirement/<int:req_id>/delete", methods=["POST"])
@@ -16079,8 +16484,20 @@ def schedule_interview():
     interview_date = (data.get("interview_date") or "").strip() or None
     interview_time = (data.get("interview_time") or "").strip()
     status = (data.get("status") or "Scheduled").strip()
+    duration_minutes = _parse_duration_minutes(data.get("duration_minutes"))
     if not resume_id or not interviewer or not interview_date:
         return jsonify({"ok": False, "error": "resume_id, interviewer, and interview_date are required"}), 400
+    # Server-side mirror of the date picker's "min" attribute (see
+    # dashboard.html) — an interview is a real-time event, so scheduling one
+    # for a date that's already passed isn't valid regardless of what the
+    # client sent. Today itself and any future date are both fine.
+    try:
+        if datetime.strptime(interview_date, "%Y-%m-%d").date() < (
+            datetime.now(timezone.utc) + INTERVIEW_TIME_ZONE_OFFSET
+        ).date():
+            return jsonify({"ok": False, "error": "Interview date cannot be in the past"}), 400
+    except ValueError:
+        return jsonify({"ok": False, "error": "Invalid interview_date"}), 400
     with db_conn() as conn:
         ensure_interview_schedule_table(conn)
         resume_row = conn.execute(
@@ -16091,12 +16508,13 @@ def schedule_interview():
         new_interview_id = conn.execute(
             """
             INSERT INTO interview_schedule
-                (resume_id, position, interviewer, interviewer_email, interview_date, interview_time, status)
-            VALUES (%s, %s, %s, %s, %s, %s, %s)
+                (resume_id, position, interviewer, interviewer_email, interview_date, interview_time,
+                 duration_minutes, status, scheduled_by_user_id)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
             RETURNING id
             """,
             (resume_id, resume_row["title"] or "", interviewer, interviewer_email,
-             interview_date, interview_time, status),
+             interview_date, interview_time, duration_minutes, status, session.get("user_id")),
         ).fetchone()["id"]
     log_audit(
         "Interviews", "Schedule", record_id=new_interview_id,
@@ -16118,6 +16536,61 @@ def schedule_interview():
 # aren't meant to be merged.
 INTERVIEW_SCHEDULE_STATUSES = ["Scheduled", "Completed", "Pending", "Cancelled"]
 
+# Options offered in the Duration dropdown (dashboard.html's schedule/edit
+# interview forms). Falls back to 60 for anything missing/invalid rather than
+# rejecting the request outright, so other callers (e.g. any future API
+# integration) that don't send duration_minutes at all keep working exactly
+# as before this field existed.
+ALLOWED_INTERVIEW_DURATIONS_MIN = [15, 30, 45, 60, 90, 120]
+
+
+def _parse_duration_minutes(raw):
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return 60
+    return val if val in ALLOWED_INTERVIEW_DURATIONS_MIN else 60
+
+
+def _format_interview_duration(minutes):
+    minutes = minutes or 60
+    if minutes < 60:
+        return f"{minutes} minutes"
+    hours, rem = divmod(minutes, 60)
+    hour_part = f"{hours} hour" + ("s" if hours != 1 else "")
+    return f"{hour_part} {rem} minutes" if rem else hour_part
+
+
+def _compute_interview_window(interview_date, interview_time, duration_minutes):
+    """One interview_schedule row's start/end as both a naive IST wall-clock
+    datetime (for display text and for Graph's timeZone-labeled calendar
+    event — see _send_interview_calendar_invite) and a UTC-aware absolute
+    instant (for the Teams onlineMeeting API, which has no separate
+    timeZone field and expects an absolute instant). Shared by
+    _send_teams_interview_invite and the reminder/auto-complete background
+    worker so the two never compute this differently.
+
+    Falls back to 10:00 IST (or now(), if interview_date itself is missing)
+    for interviews scheduled before the time field existed.
+    """
+    duration_minutes = duration_minutes or 60
+    if interview_date:
+        hour, minute = 10, 0
+        interview_time = (interview_time or "").strip()
+        if interview_time:
+            try:
+                hour, minute = (int(p) for p in interview_time.split(":")[:2])
+            except ValueError:
+                pass
+        start_dt_ist = datetime.combine(interview_date, datetime.min.time()).replace(hour=hour, minute=minute)
+        start_dt_utc = (start_dt_ist - INTERVIEW_TIME_ZONE_OFFSET).replace(tzinfo=timezone.utc)
+    else:
+        start_dt_utc = datetime.now(timezone.utc)
+        start_dt_ist = (start_dt_utc + INTERVIEW_TIME_ZONE_OFFSET).replace(tzinfo=None)
+    end_dt_ist = start_dt_ist + timedelta(minutes=duration_minutes)
+    end_dt_utc = start_dt_utc + timedelta(minutes=duration_minutes)
+    return start_dt_ist, end_dt_ist, start_dt_utc, end_dt_utc
+
 
 @app.route("/api/interview/<int:interview_id>/update", methods=["POST"])
 def update_interview_schedule(interview_id):
@@ -16136,6 +16609,7 @@ def update_interview_schedule(interview_id):
     interview_date = (data.get("interview_date") or "").strip() or None
     interview_time = (data.get("interview_time") or "").strip()
     status = (data.get("status") or "").strip()
+    duration_minutes = _parse_duration_minutes(data.get("duration_minutes"))
 
     if status not in INTERVIEW_SCHEDULE_STATUSES:
         return jsonify({"ok": False, "error": "Invalid status"}), 400
@@ -16146,7 +16620,8 @@ def update_interview_schedule(interview_id):
         ensure_interview_schedule_table(conn)
         row = conn.execute(
             """
-            SELECT i.id, i.interviewer AS current_interviewer, r.full_name
+            SELECT i.id, i.interviewer AS current_interviewer, i.interview_date AS current_interview_date,
+                   r.full_name
             FROM interview_schedule i
             JOIN resume r ON r.id = i.resume_id
             WHERE i.id = %s
@@ -16155,6 +16630,18 @@ def update_interview_schedule(interview_id):
         ).fetchone()
         if not row:
             return jsonify({"ok": False, "error": "Interview not found"}), 404
+
+        # Only reject when the date is actually being MOVED to a past date —
+        # an interview that's already in the past must still stay editable
+        # for other reasons (e.g. marking it Completed) without re-dating it.
+        try:
+            _new_date_obj = datetime.strptime(interview_date, "%Y-%m-%d").date()
+        except ValueError:
+            return jsonify({"ok": False, "error": "Invalid interview_date"}), 400
+        if _new_date_obj != row["current_interview_date"] and _new_date_obj < (
+            datetime.now(timezone.utc) + INTERVIEW_TIME_ZONE_OFFSET
+        ).date():
+            return jsonify({"ok": False, "error": "Interview date cannot be in the past"}), 400
 
         # "Assigned Only" per the RBAC matrix: an Interviewer may update only
         # interviews currently assigned to them (best-effort name match, see
@@ -16168,10 +16655,11 @@ def update_interview_schedule(interview_id):
             """
             UPDATE interview_schedule
             SET interviewer = %s, interviewer_email = %s, interview_date = %s,
-                interview_time = %s, status = %s
+                interview_time = %s, duration_minutes = %s, status = %s
             WHERE id = %s
             """,
-            (interviewer, interviewer_email, interview_date, interview_time, status, interview_id),
+            (interviewer, interviewer_email, interview_date, interview_time,
+             duration_minutes, status, interview_id),
         )
     log_audit(
         "Interviews", "Edit", record_id=interview_id,
@@ -16322,8 +16810,15 @@ def log_audit(module, action, record_id=None, record_label=None, status="Success
     Pulls the acting user from the Flask session and request metadata
     (IP/user-agent) automatically, so callers only ever need to supply the
     business-specific bits: which module, what action, and which record.
+
+    Also callable from the background interview worker thread (see
+    _interview_background_worker), which has no Flask request to pull a
+    session/IP from — has_request_context() guards every request-bound
+    lookup so that path logs an entry attributed to "System" instead of
+    raising (session/request access outside a request context errors).
     """
     try:
+        in_request = has_request_context()
         with db_conn() as conn:
             ensure_audit_log_table(conn)
             conn.execute(
@@ -16334,11 +16829,14 @@ def log_audit(module, action, record_id=None, record_label=None, status="Success
                 VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 """,
                 (
-                    session.get("user_id"), session.get("username"), session.get("role"),
+                    session.get("user_id") if in_request else None,
+                    session.get("username") if in_request else "System",
+                    session.get("role") if in_request else "system",
                     str(module)[:100], str(action)[:100],
                     str(record_id)[:100] if record_id is not None else None,
                     str(record_label)[:300] if record_label is not None else None,
-                    _client_ip()[:64], (request.headers.get("User-Agent") or "")[:500],
+                    _client_ip()[:64] if in_request else "background-job",
+                    (request.headers.get("User-Agent") or "")[:500] if in_request else "background-job",
                     str(status)[:20], (str(details)[:2000] if details else None),
                 ),
             )
@@ -16727,6 +17225,33 @@ def ensure_users_table(conn):
         )
 
 
+def _ensure_azure_oid_col():
+    """Microsoft's immutable per-account object id (Graph /me's "id" field),
+    captured on first Microsoft SSO login so later logins can match on this
+    instead of email. Needed because email alone isn't a stable login key
+    here: Graph's /me returns "mail" when an account's mailbox has it set,
+    but falls back to the tenant's own default .onmicrosoft.com alias via
+    "userPrincipalName" when it doesn't (see the SSO callback) — and
+    separately, app_user.email also has to hold the account's real
+    vaisesika.in address for the Google Calendar sync's domain-wide
+    delegation to be able to impersonate them at all (see
+    _external_calendar_sync_worker_pass). Those two needs conflict if email
+    is the only thing SSO login matches on: fixing email for Calendar sync
+    would silently break that account's SSO login the next time Graph
+    falls back to the .onmicrosoft.com UPN. Matching on this oid first
+    means email can be corrected freely without touching login."""
+    try:
+        with db_conn() as conn:
+            conn.execute(
+                "ALTER TABLE app_user ADD COLUMN IF NOT EXISTS azure_oid TEXT"
+            )
+    except Exception:
+        pass
+
+
+_ensure_azure_oid_col()
+
+
 def _ensure_password_changed_at_col():
     """Bumped only on an actual password change (self-service reset or an
     admin editing a user's password) — never by unrelated profile edits.
@@ -16927,9 +17452,299 @@ def _split_emails(raw):
     return [p.strip() for p in parts if p.strip()]
 
 
+_google_sa_key_cache = {}
+
+
+def _load_google_service_account():
+    """Reads and caches the Google service-account JSON key file once.
+    Returns None when not configured or unreadable — callers treat that as
+    "skip, don't fail," the same contract as every optional integration
+    here."""
+    if not GOOGLE_SERVICE_ACCOUNT_KEY_FILE:
+        return None
+    if _google_sa_key_cache.get("data"):
+        return _google_sa_key_cache["data"]
+    try:
+        with open(GOOGLE_SERVICE_ACCOUNT_KEY_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        _google_sa_key_cache["data"] = data
+        return data
+    except Exception as e:
+        logger.warning(f"_load_google_service_account failed: {e}")
+        return None
+
+
+_google_token_cache = {}  # impersonate_email -> {"token": ..., "expires_at": ...}
+
+
+def _get_google_calendar_token(impersonate_email):
+    """Domain-wide-delegation OAuth2 token for the Google Calendar API,
+    impersonating one specific recruiter's mailbox (the JWT "sub" claim) so
+    the token it returns can read THAT PERSON's own calendar. Requires a
+    Google Workspace super admin to have authorized this service account's
+    numeric Client ID for domain-wide delegation with the
+    calendar.readonly scope — see GOOGLE_CALENDAR_SETUP.md. Returns None on
+    any failure (not configured, admin consent missing, network error);
+    callers treat that as "skip this recruiter this pass," never raising."""
+    import time as _time
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import padding
+
+    sa = _load_google_service_account()
+    if not sa or not impersonate_email:
+        return None
+    cached = _google_token_cache.get(impersonate_email)
+    if cached and cached["expires_at"] > _time.time() + 60:
+        return cached["token"]
+    try:
+        now = int(_time.time())
+        token_uri = sa.get("token_uri", "https://oauth2.googleapis.com/token")
+        header = {"alg": "RS256", "typ": "JWT"}
+        claims = {
+            "iss": sa["client_email"],
+            "scope": "https://www.googleapis.com/auth/calendar.readonly",
+            "aud": token_uri,
+            "iat": now,
+            "exp": now + 3600,
+            "sub": impersonate_email,
+        }
+
+        def _b64(d):
+            return base64.urlsafe_b64encode(
+                json.dumps(d, separators=(",", ":")).encode("utf-8")
+            ).rstrip(b"=")
+
+        signing_input = _b64(header) + b"." + _b64(claims)
+        private_key = serialization.load_pem_private_key(
+            sa["private_key"].encode("utf-8"), password=None
+        )
+        signature = private_key.sign(signing_input, padding.PKCS1v15(), hashes.SHA256())
+        assertion = (
+            signing_input + b"." + base64.urlsafe_b64encode(signature).rstrip(b"=")
+        ).decode("ascii")
+
+        resp = requests.post(
+            token_uri,
+            data={
+                "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
+                "assertion": assertion,
+            },
+            timeout=15,
+        )
+        resp.raise_for_status()
+        token_data = resp.json()
+        _google_token_cache[impersonate_email] = {
+            "token": token_data["access_token"],
+            "expires_at": _time.time() + int(token_data.get("expires_in", 3600)),
+        }
+        return token_data["access_token"]
+    except Exception as e:
+        logger.warning(f"_get_google_calendar_token failed for {impersonate_email}: {e}")
+        return None
+
+
+def _google_calendar_list_events(impersonate_email, time_min_dt, time_max_dt):
+    """Returns raw Google Calendar event dicts from one recruiter's primary
+    calendar whose start falls in [time_min_dt, time_max_dt] (both
+    timezone-aware datetimes), or [] on any failure / not configured —
+    never raises, same best-effort contract as every Graph helper above."""
+    token = _get_google_calendar_token(impersonate_email)
+    if not token:
+        return []
+    try:
+        resp = requests.get(
+            "https://www.googleapis.com/calendar/v3/calendars/primary/events",
+            headers={"Authorization": f"Bearer {token}"},
+            params={
+                "timeMin": time_min_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "timeMax": time_max_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "singleEvents": "true",
+                "maxResults": 250,
+            },
+            timeout=20,
+        )
+        resp.raise_for_status()
+        return resp.json().get("items", [])
+    except Exception as e:
+        logger.warning(f"_google_calendar_list_events failed for {impersonate_email}: {e}")
+        return []
+
+
+def ensure_external_interview_events_table(conn):
+    """Interviews discovered by scanning recruiters' own Google Calendars
+    (see _external_calendar_sync_worker_pass) rather than scheduled through
+    this app's own flow. Keyed by iCalUID, not Google's per-calendar event
+    id: the SAME meeting invite lands as a separate calendar copy (its own
+    "id") in every attendee's calendar, but all of those copies share one
+    iCalUID — keying on that is what lets a panel interview with 3
+    recruiters collapse into a single row here instead of 3 duplicate
+    cards."""
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS external_interview_event (
+            id               SERIAL PRIMARY KEY,
+            source           TEXT NOT NULL DEFAULT 'google_calendar',
+            ical_uid         TEXT NOT NULL,
+            recruiter_emails TEXT DEFAULT '',
+            resume_id        INTEGER REFERENCES resume(id) ON DELETE SET NULL,
+            candidate_label  TEXT DEFAULT '',
+            title            TEXT DEFAULT '',
+            start_at         TIMESTAMPTZ,
+            end_at           TIMESTAMPTZ,
+            meet_link        TEXT DEFAULT '',
+            created_at       TIMESTAMPTZ DEFAULT NOW(),
+            UNIQUE (source, ical_uid)
+        )
+        """
+    )
+
+
+_EXTERNAL_CALENDAR_SYNC_POLL_SECONDS = 900  # 15 min — far less time-critical than the transcript worker's 60s poll
+_EXTERNAL_CALENDAR_SYNC_WINDOW = (timedelta(days=7), timedelta(days=45))  # look back 7 days, ahead 45 days
+
+
+def _external_calendar_sync_worker_pass():
+    """One pass of discovering interviews recruiters scheduled directly in
+    their own Google Calendar instead of through this app's "Schedule
+    Interview" flow, and storing them in external_interview_event so the
+    dashboard calendar can show them too (see the dashboard() route).
+
+    Dedup has two layers, both required by the "no duplicate entries"
+    requirement:
+      1. Cross-recruiter: the same meeting invite appears once per invited
+         recruiter's own calendar (each with its own Google event "id"
+         scoped to that calendar, but sharing one iCalUID) — collapsed by
+         the UNIQUE(source, ical_uid) upsert below into one row, merely
+         appending to that row's recruiter_emails on a repeat sighting.
+      2. Against this app's own records: if the event's candidate resolves
+         to a resume AND this app already has an interview_schedule row for
+         that candidate on the same date, the event is just this app's own
+         Teams invite showing up in the recruiter's calendar — skipped
+         entirely rather than stored as a second, redundant entry.
+    """
+    sa = _load_google_service_account()
+    if not sa:
+        return
+    with db_conn() as conn:
+        ensure_external_interview_events_table(conn)
+        recruiters = conn.execute(
+            "SELECT email FROM app_user WHERE is_active = TRUE AND email <> ''"
+        ).fetchall()
+        candidates = conn.execute(
+            "SELECT id, full_name FROM resume WHERE full_name <> ''"
+        ).fetchall()
+        own_schedule_keys = {
+            (row["resume_id"], row["interview_date"])
+            for row in conn.execute(
+                "SELECT resume_id, interview_date FROM interview_schedule "
+                "WHERE interview_date IS NOT NULL"
+            ).fetchall()
+        }
+
+        now_utc = datetime.now(timezone.utc)
+        back, ahead = _EXTERNAL_CALENDAR_SYNC_WINDOW
+        time_min, time_max = now_utc - back, now_utc + ahead
+
+        for rec in recruiters:
+            for ev in _google_calendar_list_events(rec["email"], time_min, time_max):
+                title = ev.get("summary") or ""
+                if not any(kw in title.lower() for kw in EXTERNAL_INTERVIEW_TITLE_KEYWORDS):
+                    continue
+                start_raw = (ev.get("start") or {}).get("dateTime")
+                end_raw = (ev.get("end") or {}).get("dateTime")
+                ical_uid = ev.get("iCalUID") or ev.get("id")
+                if not start_raw or not ical_uid:
+                    continue  # all-day event (no specific time) or malformed — skip
+                start_dt = datetime.fromisoformat(start_raw.replace("Z", "+00:00"))
+                end_dt = (
+                    datetime.fromisoformat(end_raw.replace("Z", "+00:00"))
+                    if end_raw else start_dt
+                )
+
+                resume_id, candidate_label = None, title
+                for c in candidates:
+                    if c["full_name"].lower() in title.lower():
+                        resume_id, candidate_label = c["id"], c["full_name"]
+                        break
+
+                interview_date_ist = (start_dt + INTERVIEW_TIME_ZONE_OFFSET).date()
+                if resume_id and (resume_id, interview_date_ist) in own_schedule_keys:
+                    continue
+
+                existing = conn.execute(
+                    "SELECT id, recruiter_emails FROM external_interview_event "
+                    "WHERE source = 'google_calendar' AND ical_uid = %s",
+                    (ical_uid,),
+                ).fetchone()
+                if existing:
+                    current = _split_emails(existing["recruiter_emails"])
+                    if rec["email"] not in current:
+                        current.append(rec["email"])
+                        conn.execute(
+                            "UPDATE external_interview_event SET recruiter_emails = %s "
+                            "WHERE id = %s",
+                            (", ".join(current), existing["id"]),
+                        )
+                    continue
+
+                conn.execute(
+                    """
+                    INSERT INTO external_interview_event
+                        (source, ical_uid, recruiter_emails, resume_id, candidate_label,
+                         title, start_at, end_at, meet_link)
+                    VALUES ('google_calendar', %s, %s, %s, %s, %s, %s, %s, %s)
+                    """,
+                    (
+                        ical_uid, rec["email"], resume_id, candidate_label, title,
+                        start_dt, end_dt, ev.get("hangoutLink") or "",
+                    ),
+                )
+
+        # Housekeeping: drop synced events that have aged out of the
+        # dashboard's own 3-month lookback window so this table doesn't grow
+        # forever.
+        conn.execute(
+            "DELETE FROM external_interview_event WHERE start_at < NOW() - INTERVAL '3 months'"
+        )
+
+
+def _external_calendar_sync_worker():
+    """Runs _external_calendar_sync_worker_pass() forever on a daemon
+    thread, started once from the __main__ entrypoint alongside
+    _interview_background_worker — never on import. A failure in one pass
+    is logged and simply retried on the next poll rather than killing the
+    thread."""
+    while True:
+        try:
+            _external_calendar_sync_worker_pass()
+        except Exception:
+            logger.exception("_external_calendar_sync_worker pass failed")
+        time.sleep(_EXTERNAL_CALENDAR_SYNC_POLL_SECONDS)
+
+
 def _create_teams_meeting(subject, start_dt, end_dt):
     """Creates an online meeting under TEAMS_ORGANIZER_UPN. Returns
-    (meeting_id, join_url, error) — error is None on success."""
+    (meeting_id, join_url, error) — error is None on success.
+
+    lobbyBypassSettings scope "everyone" skips the Teams waiting-room/lobby
+    entirely for every participant (internal or external) — without it,
+    Teams' default meeting policy routes the candidate (never part of this
+    org's tenant) into the lobby, where only someone actively in the
+    meeting as organizer/co-organizer can click "Admit". The organizer here
+    (TEAMS_ORGANIZER_UPN) is a shared mailbox nobody actually signs into
+    Teams as, so with the default policy nobody is ever present to let the
+    candidate in at all — this is what was reported as "not able to let
+    the candidate enter."
+
+    recordAutomatically: tenant Meeting policy having Recording/Transcription
+    switched "On" only makes those features *available* in a call — nothing
+    about that policy actually starts them without a participant clicking
+    "Record and transcribe" themselves. This per-meeting Graph property
+    (documented on the onlineMeeting resource) is the actual auto-start
+    switch, and setting it here means every interview meeting this app
+    creates requests auto-recording at creation time, with no admin-portal
+    setting or manual click needed per call.
+    """
     token = _get_graph_token()
     if not token:
         return None, None, "Microsoft Graph not configured"
@@ -16941,6 +17756,8 @@ def _create_teams_meeting(subject, start_dt, end_dt):
                 "subject": subject,
                 "startDateTime": start_dt.isoformat(),
                 "endDateTime": end_dt.isoformat(),
+                "lobbyBypassSettings": {"scope": "everyone"},
+                "recordAutomatically": True,
             },
             timeout=15,
         )
@@ -16952,10 +17769,25 @@ def _create_teams_meeting(subject, start_dt, end_dt):
         return None, None, str(e)
 
 
-def _send_interview_calendar_invite(subject, start_dt, end_dt, attendee_emails, body_html):
+def _send_interview_calendar_invite(subject, start_dt, end_dt, attendee_emails, body_html,
+                                     time_zone="UTC"):
     """Sends an Outlook calendar event (with the Teams join link in its body)
     to every given attendee email, from TEAMS_ORGANIZER_UPN. Returns
-    (ok, error)."""
+    (ok, error).
+
+    `start_dt`/`end_dt` must be naive (no tzinfo) wall-clock datetimes IN
+    `time_zone` — not absolute UTC instants. Graph's /events API treats
+    start.dateTime/end.dateTime as local time *in whatever zone start.timeZone/
+    end.timeZone names*, not as a UTC instant to convert — passing a UTC
+    instant labeled "UTC" previously meant the invite's displayed time only
+    came out correct for a recipient whose own calendar/mailbox happens to
+    default to UTC, which (for e.g. the interviews@vaisesika.in organizer
+    mailbox, never explicitly configured to India Standard Time) silently
+    showed the raw UTC clock numbers instead of the IST time that was
+    actually scheduled. Every caller in this app schedules in IST, so callers
+    should pass the IST wall-clock datetime with time_zone="India Standard
+    Time" rather than converting to UTC first.
+    """
     token = _get_graph_token()
     if not token:
         return False, "Microsoft Graph not configured"
@@ -16965,6 +17797,7 @@ def _send_interview_calendar_invite(subject, start_dt, end_dt, attendee_emails, 
     ]
     if not attendees:
         return False, "No attendee email addresses available"
+    logger.info(f"_send_interview_calendar_invite: sending to {[a['emailAddress']['address'] for a in attendees]}")
     try:
         resp = requests.post(
             f"https://graph.microsoft.com/v1.0/users/{_TEAMS_ORGANIZER_ID}/events",
@@ -16972,8 +17805,8 @@ def _send_interview_calendar_invite(subject, start_dt, end_dt, attendee_emails, 
             json={
                 "subject": subject,
                 "body": {"contentType": "HTML", "content": body_html},
-                "start": {"dateTime": start_dt.isoformat(), "timeZone": "UTC"},
-                "end": {"dateTime": end_dt.isoformat(), "timeZone": "UTC"},
+                "start": {"dateTime": start_dt.isoformat(), "timeZone": time_zone},
+                "end": {"dateTime": end_dt.isoformat(), "timeZone": time_zone},
                 "attendees": attendees,
             },
             timeout=15,
@@ -16983,6 +17816,152 @@ def _send_interview_calendar_invite(subject, start_dt, end_dt, attendee_emails, 
     except Exception as e:
         logger.warning(f"_send_interview_calendar_invite failed: {e}")
         return False, str(e)
+
+
+# How long after an interview's scheduled end time the background worker
+# keeps checking Microsoft Graph for a Teams-generated transcript (see
+# _try_auto_fetch_teams_transcript) before giving up — Teams usually
+# finishes processing within a few minutes of the call ending, but this
+# gives real slack for a long/delayed upload without polling Graph forever
+# for a meeting that was never actually recorded (e.g. nobody started
+# recording, or the meeting was created but never actually held).
+TRANSCRIPT_AUTO_FETCH_WINDOW_HOURS = 3
+
+
+def _graph_list_meeting_transcripts(meeting_id):
+    """Returns the list of transcript metadata dicts Graph has for a Teams
+    onlineMeeting (each with its own "id" to pass to
+    _graph_get_transcript_vtt), or [] if none exist yet / Graph isn't
+    configured / the call fails — never raises, same best-effort contract
+    as every other Graph helper here. Requires the
+    OnlineMeetingTranscript.Read.All application permission granted (with
+    admin consent) on the Azure AD app registration — without it this
+    silently returns [] forever, same as "not configured.\""""
+    token = _get_graph_token()
+    if not token or not meeting_id:
+        return []
+    try:
+        resp = requests.get(
+            f"https://graph.microsoft.com/v1.0/users/{_TEAMS_ORGANIZER_ID}"
+            f"/onlineMeetings/{meeting_id}/transcripts",
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=15,
+        )
+        resp.raise_for_status()
+        return resp.json().get("value", [])
+    except Exception as e:
+        logger.warning(f"_graph_list_meeting_transcripts failed for meeting_id={meeting_id}: {e}")
+        return []
+
+
+def _graph_get_transcript_vtt(meeting_id, transcript_id):
+    """Downloads one transcript's raw WebVTT content (see
+    _parse_vtt_transcript for turning it into plain dialogue text), or None
+    on any failure."""
+    token = _get_graph_token()
+    if not token:
+        return None
+    try:
+        resp = requests.get(
+            f"https://graph.microsoft.com/v1.0/users/{_TEAMS_ORGANIZER_ID}"
+            f"/onlineMeetings/{meeting_id}/transcripts/{transcript_id}/content",
+            headers={"Authorization": f"Bearer {token}", "Accept": "text/vtt"},
+            params={"$format": "text/vtt"},
+            timeout=30,
+        )
+        resp.raise_for_status()
+        return resp.text
+    except Exception as e:
+        logger.warning(f"_graph_get_transcript_vtt failed for meeting_id={meeting_id}, "
+                        f"transcript_id={transcript_id}: {e}")
+        return None
+
+
+_VTT_CUE_TIMING_RE = re.compile(r'^\d{2}:\d{2}:\d{2}\.\d{3}\s*-->\s*\d{2}:\d{2}:\d{2}\.\d{3}')
+_VTT_SPEAKER_RE = re.compile(r'^<v\s+([^>]+)>(.*)$')
+
+
+def _parse_vtt_transcript(vtt_text):
+    """Strips WebVTT's cue-number/timing scaffolding down to plain
+    speaker-attributed dialogue lines — Graph's documented format for this
+    content type tags each line with <v Speaker Name>text</v something
+    like:
+        WEBVTT
+
+        1
+        00:00:01.000 --> 00:00:04.000
+        <v Sindhu Sundaramoorthy>Hi Prasanth, thanks for joining.</v>
+
+    becomes:
+        Sindhu Sundaramoorthy: Hi Prasanth, thanks for joining.
+
+    A line with no <v> tag is kept as-is rather than dropped, so this
+    degrades gracefully against formatting variations instead of silently
+    losing content.
+    """
+    lines_out = []
+    for raw_line in (vtt_text or "").splitlines():
+        line = raw_line.strip()
+        if not line or line == "WEBVTT" or line.isdigit() or _VTT_CUE_TIMING_RE.match(line):
+            continue
+        m = _VTT_SPEAKER_RE.match(line)
+        if m:
+            speaker = m.group(1).strip()
+            text = re.sub(r"</v>\s*$", "", m.group(2)).strip()
+            lines_out.append(f"{speaker}: {text}")
+        else:
+            lines_out.append(line)
+    return "\n".join(lines_out).strip()
+
+
+def _try_auto_fetch_teams_transcript(conn, row, now_ist, end_ist):
+    """Called once an interview's end time has passed and no transcript
+    exists yet for its candidate (see _interview_background_worker_pass) —
+    checks Microsoft Graph for a Teams-generated transcript of that
+    meeting, and if one is ready, downloads, parses, and stores it exactly
+    like a manual upload would (same table, same AI fitment analysis
+    trigger), so manual upload stays fully available as a fallback/override
+    and the UI needs no changes to show either source. Returns True once a
+    transcript exists (freshly fetched or already there), else False.
+
+    Gives up after TRANSCRIPT_AUTO_FETCH_WINDOW_HOURS past the interview's
+    end time rather than polling Graph indefinitely for a meeting that may
+    never produce one (nobody started recording, meeting never actually
+    held, etc.) — manual upload remains the fallback at that point.
+    """
+    if not row["teams_meeting_id"]:
+        return False
+    if (now_ist - end_ist) > timedelta(hours=TRANSCRIPT_AUTO_FETCH_WINDOW_HOURS):
+        return False
+
+    for t in _graph_list_meeting_transcripts(row["teams_meeting_id"]):
+        vtt = _graph_get_transcript_vtt(row["teams_meeting_id"], t.get("id"))
+        if not vtt:
+            continue
+        transcript_text = _parse_vtt_transcript(vtt)
+        if not transcript_text:
+            continue
+
+        stored_name = f"{uuid.uuid4().hex}.txt"
+        (TRANSCRIPT_UPLOAD_FOLDER / stored_name).write_text(transcript_text, encoding="utf-8")
+        new_row = conn.execute(
+            """
+            INSERT INTO interview_transcripts
+                (resume_id, jd_id, original_filename, stored_filename, transcript_text, source)
+            VALUES (%s, %s, %s, %s, %s, 'teams_auto')
+            RETURNING id
+            """,
+            (row["resume_id"], row["jd_id"], "Teams-auto-transcript.txt", stored_name, transcript_text),
+        ).fetchone()
+        log_audit(
+            "Interviews", "Auto-Fetched Transcript", record_id=row["id"],
+            record_label=row["full_name"],
+        )
+        if row["jd_id"]:
+            trigger_background_transcript_analysis(new_row["id"])
+        return True
+
+    return False
 
 
 def _update_invite_status(interview_id, status, meeting_id, join_url):
@@ -17012,8 +17991,8 @@ def _send_teams_interview_invite(interview_id):
             row = conn.execute(
                 """
                 SELECT i.id, i.interviewer, i.interviewer_email, i.interview_date, i.interview_time,
-                       i.position, r.full_name, r.email AS candidate_email, r.requirement_id, r.jd_title,
-                       req.requirement_code
+                       i.duration_minutes, i.position, r.full_name, r.email AS candidate_email,
+                       r.requirement_id, r.jd_title, req.requirement_code
                 FROM interview_schedule i
                 JOIN resume r ON r.id = i.resume_id
                 LEFT JOIN requirement req ON req.id = r.requirement_id
@@ -17032,20 +18011,10 @@ def _send_teams_interview_invite(interview_id):
         req_part = f" (Req {row['requirement_code']})" if row["requirement_code"] else ""
         subject = f"Interview: {row['full_name']}{jd_part}{req_part}"
 
-        interview_date = row["interview_date"]
-        interview_time = (row["interview_time"] or "").strip()
-        if interview_date:
-            hour, minute = 10, 0  # fallback for interviews scheduled before the time field existed
-            if interview_time:
-                try:
-                    hour, minute = (int(p) for p in interview_time.split(":")[:2])
-                except ValueError:
-                    pass
-            start_dt_ist = datetime.combine(interview_date, datetime.min.time()).replace(hour=hour, minute=minute)
-            start_dt = (start_dt_ist - INTERVIEW_TIME_ZONE_OFFSET).replace(tzinfo=timezone.utc)
-        else:
-            start_dt = datetime.now(timezone.utc)
-        end_dt = start_dt + timedelta(hours=1)
+        duration_minutes = row["duration_minutes"] or 60
+        start_dt_ist, end_dt_ist, start_dt, end_dt = _compute_interview_window(
+            row["interview_date"], row["interview_time"], duration_minutes
+        )
 
         meeting_id, join_url, meeting_err = _create_teams_meeting(subject, start_dt, end_dt)
         if meeting_err:
@@ -17056,13 +18025,41 @@ def _send_teams_interview_invite(interview_id):
             )
             return {"status": "Failed", "join_url": None, "error": meeting_err}
 
-        body_html = (
-            f"<p>Interview scheduled for <b>{row['full_name']}</b>{jd_part}{req_part}.</p>"
-            f"<p>Interviewer: {row['interviewer'] or '—'}</p>"
-            f'<p><a href="{join_url}">Join Microsoft Teams Meeting</a></p>'
-        )
+        date_str = start_dt_ist.strftime("%A, %d %B %Y")
+        time_str = start_dt_ist.strftime("%I:%M %p").lstrip("0") + " IST"
+        duration_str = _format_interview_duration(duration_minutes)
+        position_display = row["position"] or row["jd_title"] or "—"
+        body_html = f"""
+<div style="font-family:'Segoe UI',Arial,sans-serif;max-width:560px;">
+  <div style="background:#1e3a8a;padding:16px 24px;border-radius:8px 8px 0 0;">
+    <span style="color:#ffffff;font-size:18px;font-weight:600;">Interview Scheduled</span>
+  </div>
+  <div style="border:1px solid #e2e8f0;border-top:none;border-radius:0 0 8px 8px;padding:24px;">
+    <p style="font-size:15px;color:#1f2937;margin:0 0 16px;">
+      An interview has been scheduled{jd_part}{req_part}. Details below.
+    </p>
+    <table style="width:100%;border-collapse:collapse;font-size:14px;color:#1f2937;">
+      <tr><td style="padding:6px 0;width:130px;color:#6b7280;font-weight:600;">Candidate</td><td style="padding:6px 0;">{row['full_name']}</td></tr>
+      <tr><td style="padding:6px 0;color:#6b7280;font-weight:600;">Position</td><td style="padding:6px 0;">{position_display}</td></tr>
+      <tr><td style="padding:6px 0;color:#6b7280;font-weight:600;">Interviewer(s)</td><td style="padding:6px 0;">{row['interviewer'] or '—'}</td></tr>
+      <tr><td style="padding:6px 0;color:#6b7280;font-weight:600;">Date</td><td style="padding:6px 0;">{date_str}</td></tr>
+      <tr><td style="padding:6px 0;color:#6b7280;font-weight:600;">Time</td><td style="padding:6px 0;">{time_str}</td></tr>
+      <tr><td style="padding:6px 0;color:#6b7280;font-weight:600;">Duration</td><td style="padding:6px 0;">{duration_str}</td></tr>
+    </table>
+    <div style="margin-top:22px;">
+      <a href="{join_url}" style="background:#1e3a8a;color:#ffffff;text-decoration:none;padding:12px 22px;border-radius:6px;font-weight:600;font-size:14px;display:inline-block;">Join Microsoft Teams Meeting</a>
+    </div>
+    <p style="font-size:12.5px;color:#9ca3af;margin:20px 0 0;">
+      This invite was sent automatically by TalentEdge AI. Please contact your recruiter if you need to reschedule.
+    </p>
+  </div>
+</div>
+"""
         attendee_emails = [row["candidate_email"]] + _split_emails(row["interviewer_email"])
-        invite_ok, invite_err = _send_interview_calendar_invite(subject, start_dt, end_dt, attendee_emails, body_html)
+        invite_ok, invite_err = _send_interview_calendar_invite(
+            subject, start_dt_ist, end_dt_ist, attendee_emails, body_html,
+            time_zone="India Standard Time",
+        )
 
         if invite_ok:
             _update_invite_status(interview_id, "Sent", meeting_id, join_url)
@@ -17090,7 +18087,7 @@ def _send_teams_interview_invite(interview_id):
         return {"status": "Failed", "join_url": None, "error": "Unexpected error"}
 
 
-def _send_email(to_addr, subject, body):
+def _send_email(to_addr, subject, body, reply_to=None):
     """Stdlib-only (no new dependency). If SMTP_HOST is unset (the default
     — this app has no mail relay configured anywhere), logs the message
     instead of attempting a real send, so this feature is fully testable
@@ -17098,6 +18095,12 @@ def _send_email(to_addr, subject, body):
     must not break the password-reset flow itself; the reset link/new
     password already took effect regardless of whether the notification
     email made it out.
+
+    reply_to lets a mail that's physically sent from the one shared
+    SMTP_FROM_EMAIL mailbox still route replies to whoever actually owns
+    it (e.g. the recruiter who scheduled the interview) — this app has no
+    per-recruiter SMTP credentials, so it can't send genuinely "from" each
+    recruiter's own mailbox, and Reply-To is the practical stand-in.
     """
     if not to_addr:
         logger.warning(f"_send_email: no recipient address, skipping. subject={subject!r}")
@@ -17110,6 +18113,8 @@ def _send_email(to_addr, subject, body):
         msg["Subject"] = subject
         msg["From"] = SMTP_FROM_EMAIL
         msg["To"] = to_addr
+        if reply_to:
+            msg["Reply-To"] = reply_to
         with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=10) as server:
             if SMTP_USE_TLS:
                 server.starttls()
@@ -17119,6 +18124,140 @@ def _send_email(to_addr, subject, body):
         logger.info(f"Email sent via {SMTP_HOST} to {to_addr}: {subject!r}")
     except Exception as e:
         logger.warning(f"_send_email failed to {to_addr}: {e}", exc_info=True)
+
+
+INTERVIEW_REMINDER_LEAD_MINUTES = 15
+_INTERVIEW_WORKER_POLL_SECONDS = 60
+
+
+def _interview_background_worker_pass():
+    """One pass of the background interview worker (see
+    _interview_background_worker): for every still-"Scheduled" interview,
+    (1) sends a one-time reminder email, INTERVIEW_REMINDER_LEAD_MINUTES
+    before it starts, to the candidate, whoever scheduled it, and every
+    interviewer on the panel. The candidate and interviewer(s) also get
+    Outlook's own built-in calendar reminder as attendees (see
+    _send_teams_interview_invite), but that one only fires if they actually
+    added the invite to a calendar app rather than just reading the email —
+    unreliable for an external candidate with no reason to do that, which is
+    why this reminder is sent directly and includes the join link itself
+    rather than pointing at the dashboard (the candidate has no login to
+    it). The recruiter who scheduled it is never a calendar attendee at
+    all, so without this they'd get no reminder whatsoever — and (2) auto-marks it
+    "Completed" once its scheduled end time has passed AND an interview
+    transcript exists for that candidate — checking first for a manually
+    uploaded one, then (see _try_auto_fetch_teams_transcript) attempting to
+    pull one automatically from the Teams meeting's own recording/
+    transcription. Transcript existence is a hard gate here, by explicit
+    product decision: time passing alone never auto-completes an interview,
+    since nothing yet confirms it actually happened (candidate no-show,
+    reschedule, etc.) until a transcript backs it up.
+
+    interview_transcripts has no column tying it to one specific
+    interview_schedule row — it's keyed to resume_id/jd_id, not to a single
+    interview occurrence (see ensure_interview_transcripts_table) — so this
+    matches on resume_id and requires the transcript to have been uploaded
+    on/after the interview's own scheduled date, as the closest available
+    approximation; a candidate with multiple interview rounds and multiple
+    transcripts is the one case this heuristic can't perfectly disambiguate.
+    """
+    now_ist = (datetime.now(timezone.utc) + INTERVIEW_TIME_ZONE_OFFSET).replace(tzinfo=None)
+    with db_conn() as conn:
+        ensure_interview_schedule_table(conn)
+        ensure_interview_transcripts_table(conn)
+        rows = conn.execute(
+            """
+            SELECT i.id, i.interview_date, i.interview_time, i.duration_minutes,
+                   i.reminder_sent, i.interviewer_email, i.teams_join_url, i.teams_meeting_id,
+                   r.id AS resume_id, r.full_name, r.email AS candidate_email, r.jd_id,
+                   u.email AS scheduler_email, u.full_name AS scheduler_name
+            FROM interview_schedule i
+            JOIN resume r ON r.id = i.resume_id
+            LEFT JOIN app_user u ON u.id = i.scheduled_by_user_id
+            WHERE i.status = 'Scheduled' AND i.interview_date IS NOT NULL
+            """
+        ).fetchall()
+
+        for row in rows:
+            start_ist, end_ist, _, _ = _compute_interview_window(
+                row["interview_date"], row["interview_time"], row["duration_minutes"]
+            )
+            minutes_until_start = (start_ist - now_ist).total_seconds() / 60
+
+            if not row["reminder_sent"] and 0 <= minutes_until_start <= INTERVIEW_REMINDER_LEAD_MINUTES:
+                recipients = []
+                if row["candidate_email"]:
+                    recipients.append(row["candidate_email"])
+                if row["scheduler_email"]:
+                    recipients.append(row["scheduler_email"])
+                recipients.extend(_split_emails(row["interviewer_email"]))
+                recipients = list(dict.fromkeys(e for e in recipients if e))
+                if recipients:
+                    time_str = start_ist.strftime("%I:%M %p").lstrip("0") + " IST"
+                    subject = f"Reminder: Interview with {row['full_name']} starts soon"
+                    join_line = (
+                        f"Join link: {row['teams_join_url']}\n\n"
+                        if row["teams_join_url"]
+                        else "Check the Hiring Dashboard for the Microsoft Teams join link.\n\n"
+                    )
+                    scheduled_by_line = (
+                        f"Scheduled by: {row['scheduler_name'] or row['scheduler_email']} "
+                        f"({row['scheduler_email']})\n\n"
+                        if row["scheduler_email"]
+                        else ""
+                    )
+                    body = (
+                        f"This is a reminder that the interview with {row['full_name']} "
+                        f"is scheduled to start at {time_str} (in about "
+                        f"{INTERVIEW_REMINDER_LEAD_MINUTES} minutes).\n\n"
+                        f"{join_line}"
+                        f"{scheduled_by_line}"
+                    )
+                    # Still physically sent from the one shared SMTP_FROM_EMAIL
+                    # mailbox (see _send_email), but Reply-To routes any reply
+                    # straight to whoever actually scheduled this interview,
+                    # not to that shared mailbox.
+                    for addr in recipients:
+                        _send_email(addr, subject, body, reply_to=row["scheduler_email"])
+                conn.execute(
+                    "UPDATE interview_schedule SET reminder_sent = TRUE WHERE id = %s", (row["id"],)
+                )
+
+            if end_ist <= now_ist:
+                transcript = conn.execute(
+                    """
+                    SELECT 1 FROM interview_transcripts
+                    WHERE resume_id = %s AND uploaded_at >= %s
+                    LIMIT 1
+                    """,
+                    (row["resume_id"], row["interview_date"]),
+                ).fetchone()
+                if not transcript:
+                    transcript = _try_auto_fetch_teams_transcript(conn, row, now_ist, end_ist)
+                if transcript:
+                    conn.execute(
+                        "UPDATE interview_schedule SET status = 'Completed' WHERE id = %s", (row["id"],)
+                    )
+                    log_audit(
+                        "Interviews", "Auto-Completed", record_id=row["id"],
+                        record_label=row["full_name"],
+                    )
+
+
+def _interview_background_worker():
+    """Runs _interview_background_worker_pass() forever on a daemon thread,
+    started once from the __main__ entrypoint (see bottom of file) — never
+    on import, so importing this module elsewhere (e.g. a test script)
+    doesn't spin up a persistent thread. A failure in one pass (DB/VPN
+    temporarily down, etc.) is logged and simply retried on the next poll
+    rather than killing the thread.
+    """
+    while True:
+        try:
+            _interview_background_worker_pass()
+        except Exception:
+            logger.exception("_interview_background_worker pass failed")
+        time.sleep(_INTERVIEW_WORKER_POLL_SECONDS)
 
 
 @app.context_processor
@@ -17436,7 +18575,7 @@ def microsoft_callback():
         access_token = token_resp.json()["access_token"]
 
         me_resp = requests.get(
-            "https://graph.microsoft.com/v1.0/me?$select=mail,userPrincipalName,displayName",
+            "https://graph.microsoft.com/v1.0/me?$select=id,mail,userPrincipalName,displayName",
             headers={"Authorization": f"Bearer {access_token}"},
             timeout=15,
         )
@@ -17448,15 +18587,31 @@ def microsoft_callback():
         return redirect(url_for("login"))
 
     sso_email = (me.get("mail") or me.get("userPrincipalName") or "").strip().lower()
-    if not sso_email:
+    azure_oid = (me.get("id") or "").strip()
+    if not sso_email and not azure_oid:
         flash("Invalid username or password.", "error")
         return redirect(url_for("login"))
 
     with db_conn() as conn:
         ensure_users_table(conn)
-        row = conn.execute(
-            "SELECT * FROM app_user WHERE LOWER(email) = %s", (sso_email,)
-        ).fetchone()
+        row = None
+        if azure_oid:
+            row = conn.execute(
+                "SELECT * FROM app_user WHERE azure_oid = %s", (azure_oid,)
+            ).fetchone()
+        if not row and sso_email:
+            row = conn.execute(
+                "SELECT * FROM app_user WHERE LOWER(email) = %s", (sso_email,)
+            ).fetchone()
+            # First SSO login for this account — link it to the stable
+            # Microsoft oid so a later, deliberate correction to a real
+            # vaisesika.in email (e.g. for Google Calendar sync) doesn't
+            # also break this account's ability to log in via SSO.
+            if row and azure_oid:
+                conn.execute(
+                    "UPDATE app_user SET azure_oid = %s WHERE id = %s",
+                    (azure_oid, row["id"]),
+                )
 
     if not row or not row["is_active"]:
         log_audit("Auth", "Login", record_label=sso_email, status="Failure",
@@ -17739,9 +18894,26 @@ def user_delete(user_id):
     if session.get("user_id") == user_id:
         flash("You cannot delete your own account while logged in.", "error")
         return redirect(url_for("user_management"))
-    with db_conn() as conn:
-        row = conn.execute("SELECT username FROM app_user WHERE id = %s", (user_id,)).fetchone()
-        conn.execute("DELETE FROM app_user WHERE id = %s", (user_id,))
+    try:
+        with db_conn() as conn:
+            row = conn.execute("SELECT username FROM app_user WHERE id = %s", (user_id,)).fetchone()
+            conn.execute("DELETE FROM app_user WHERE id = %s", (user_id,))
+    except psycopg2.errors.ForeignKeyViolation:
+        # This user is still referenced elsewhere (a JD they approved/
+        # rejected, an interview they scheduled, a transcript they
+        # uploaded, etc.) — deleting them outright would silently break
+        # that history's "who did this" trail. Deactivating keeps every
+        # past record intact while blocking the account from logging in,
+        # which is what this situation actually calls for.
+        flash(
+            "This user can't be deleted — they're still referenced elsewhere in the system "
+            "(e.g. a job description they approved/rejected, an interview they scheduled, or "
+            "a transcript they uploaded), and removing them would break that history. "
+            "Deactivate their account instead (Edit → uncheck Active) to block their login "
+            "while keeping that history intact.",
+            "error",
+        )
+        return redirect(url_for("user_management"))
     log_audit("User Management", "Delete", record_id=user_id, record_label=row["username"] if row else None)
     flash("User deleted.", "success")
     return redirect(url_for("user_management"))
@@ -17778,6 +18950,18 @@ if __name__ == "__main__":
     _ssl_cert = next(_ssl_dir.glob("*-chain.pem"), None) if _ssl_dir.is_dir() else None
     _ssl_key = next(_ssl_dir.glob("*-key.pem"), None) if _ssl_dir.is_dir() else None
     _ssl_context = (str(_ssl_cert), str(_ssl_key)) if _ssl_cert and _ssl_key else None
+
+    # Interview reminder emails + transcript-gated auto-complete (see
+    # _interview_background_worker) — daemon so it never blocks process exit;
+    # started here (not at module import time) so importing app.py elsewhere
+    # never spins up a persistent thread of its own.
+    threading.Thread(target=_interview_background_worker, daemon=True).start()
+
+    # Finds interviews recruiters scheduled directly in their own Google
+    # Calendar, outside this app's own Schedule Interview flow (see
+    # _external_calendar_sync_worker_pass) — no-ops every pass until
+    # GOOGLE_SERVICE_ACCOUNT_KEY_FILE is configured.
+    threading.Thread(target=_external_calendar_sync_worker, daemon=True).start()
 
     app.run(
         debug=True,

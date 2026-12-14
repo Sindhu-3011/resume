@@ -47,6 +47,16 @@
     </div>
 
     <div>
+        <label for="location">Location</label>
+        <select id="location" name="location" class="form-select">
+            <option value="">—</option>
+            {% for loc in location_options %}
+            <option value="{{ loc }}" {% if requirement and requirement.location == loc %}selected{% endif %}>{{ loc }}</option>
+            {% endfor %}
+        </select>
+    </div>
+
+    <div>
         <label for="num_requirement"># of Requirement</label>
         <input id="num_requirement" name="num_requirement" type="number" min="0" step="1"
                value="{{ requirement.num_requirement if requirement else 1 }}">
@@ -80,11 +90,11 @@
     </div>
 
     <div>
-        <label for="onsite_offshore">Onsite/Offshore</label>
+        <label for="onsite_offshore">Mode of Work</label>
         <select id="onsite_offshore" name="onsite_offshore" class="form-select">
             <option value="">—</option>
             {% for o in onsite_offshore_options %}
-            <option value="{{ o }}" {% if requirement and requirement.onsite_offshore == o %}selected{% endif %}>{{ o }}</option>
+            <option value="{{ o }}" {% if requirement and requirement.onsite_offshore == o %}selected{% endif %}>{{ onsite_offshore_labels.get(o, o) }}</option>
             {% endfor %}
         </select>
     </div>

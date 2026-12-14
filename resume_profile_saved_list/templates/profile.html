@@ -483,6 +483,7 @@ function saveComments() {
                     {% if can_write('interview_transcript') %}
                     <form method="POST" action="{{ url_for('delete_interview_transcript', transcript_id=t.id) }}"
                           class="app-confirm-form" data-confirm-message="Delete this interview transcript? This cannot be undone."
+                          data-confirm-title="Delete Interview Transcript" data-confirm-ok-label="Delete"
                           style="display:inline;">
                         <button type="submit" class="button danger" style="padding:5px 11px;font-size:0.8rem;">Delete</button>
                     </form>

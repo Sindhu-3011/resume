@@ -125,9 +125,17 @@ Save this value alongside the two IDs from Step 4.
    - `OnlineMeetings.ReadWrite.All`
 6. Clear the search box, type again, and check the box next to:
    - `Calendars.ReadWrite`
-7. Click **"Add permissions"** at the bottom of the panel.
+7. Clear the search box, type again, and check the box next to:
+   - `OnlineMeetingTranscript.Read.All`
 
-You'll now see both permissions listed, each with a **yellow warning
+   This one is what lets the app automatically pull the transcript of a
+   finished interview (to check candidate fitment) — without it, every
+   interview still gets created and the meeting still happens, but the
+   app can never read back what was said, and you'll see `403 Forbidden`
+   errors in its logs every time it tries.
+8. Click **"Add permissions"** at the bottom of the panel.
+
+You'll now see three permissions listed, each with a **yellow warning
 triangle** saying something like "Not granted for [your company]." That's
 expected — the next step fixes it.
 

@@ -96,13 +96,18 @@
     <div class="section-header" style="margin-bottom:14px;">
         <div class="section-icon icon-experience">&#128187;</div>
         <h2>Top Open Requirements</h2>
-        <a class="dash-link" style="margin-left:auto;font-size:0.85rem;" href="{{ url_for('requirement_management') }}">View all &rarr;</a>
+        <div style="margin-left:auto;display:flex;align-items:center;gap:14px;">
+            {% if top_requirements %}
+            <a class="button secondary" style="padding:4px 10px;font-size:0.8rem;" href="{{ url_for('requirement_top_open_report_pdf') }}">&#128196; Export PDF</a>
+            {% endif %}
+            <a class="dash-link" style="font-size:0.85rem;" href="{{ url_for('requirement_management') }}">View all &rarr;</a>
+        </div>
     </div>
     {% if top_requirements %}
     <div style="overflow-x:auto;">
     <table class="jdm-table">
         <thead>
-            <tr><th>Requirement</th><th>Client / Division</th><th>Profiles Shared</th><th>Onsite/Offshore</th><th>Interviewed</th><th>Offered</th></tr>
+            <tr><th>Requirement</th><th>Client / Division</th><th>No. of Candidates</th><th>Location</th><th>Mode of Work</th><th>Interviewed</th><th>Offered</th></tr>
         </thead>
         <tbody>
         {% for r in top_requirements %}
@@ -110,7 +115,8 @@
                 <td><a class="jdm-link" href="{{ url_for('requirement_detail', req_id=r.id) }}">{{ r.requirement_name }}</a></td>
                 <td>{{ r.client or '—' }}{% if r.division %} / {{ r.division }}{% endif %}</td>
                 <td>{{ r.profiles_shared }}</td>
-                <td>{{ r.onsite_offshore or '—' }}</td>
+                <td>{{ r.location or '—' }}</td>
+                <td>{{ onsite_offshore_labels.get(r.onsite_offshore, r.onsite_offshore) or '—' }}</td>
                 <td>{{ r.interviewed }}</td>
                 <td>{{ r.offered }}</td>
             </tr>
@@ -172,10 +178,20 @@
     var viewMonth = today.getMonth();
     var selectedCell = null;
 
+    // The page itself only has data for "the last 3 months" (see the note
+    // above the calendar, and the dashboard route's own 3-month query) — the
+    // Prev arrow let you page back indefinitely into months with no events
+    // and nothing to show, which just looked broken. 2 months back from the
+    // current one, inclusive of the current month, is exactly 3 months.
+    var minViewYear = today.getFullYear();
+    var minViewMonth = today.getMonth() - 2;
+    if (minViewMonth < 0) { minViewMonth += 12; minViewYear -= 1; }
+
     var grid = document.getElementById('calGrid');
     var label = document.getElementById('calMonthLabel');
     var dayTitle = document.getElementById('calDayTitle');
     var dayList = document.getElementById('calDayList');
+    var prevBtn = document.getElementById('calPrevBtn');
 
     function pad(n) { return n < 10 ? '0' + n : '' + n; }
 
@@ -186,14 +202,21 @@
         items.forEach(function (e) {
             var row = document.createElement('div');
             row.className = 'cal-day-item';
+            var syncedBadge = e.source === 'google_calendar'
+                ? ' <span class="role-badge" style="background:#4285F4;color:#fff;" title="Found in a recruiter\'s own Google Calendar, not scheduled through this app">Synced &middot; Google Calendar</span>'
+                : '';
             row.innerHTML = '<strong>' + e.candidate + '</strong> &mdash; ' + e.position +
-                '<br><span class="muted">Interviewer: ' + e.interviewer + ' &middot; <span class="role-badge">' + e.status + '</span></span>';
+                '<br><span class="muted">Interviewer: ' + e.interviewer + ' &middot; <span class="role-badge">' + e.status + '</span>' + syncedBadge + '</span>';
             dayList.appendChild(row);
         });
     }
 
     function render() {
         label.textContent = monthNames[viewMonth] + ' ' + viewYear;
+        var atEarliest = (viewYear < minViewYear) || (viewYear === minViewYear && viewMonth <= minViewMonth);
+        prevBtn.disabled = atEarliest;
+        prevBtn.style.opacity = atEarliest ? '0.4' : '';
+        prevBtn.style.cursor = atEarliest ? 'not-allowed' : '';
         grid.innerHTML = '';
         ['Su','Mo','Tu','We','Th','Fr','Sa'].forEach(function (d) {
             var h = document.createElement('div');
@@ -229,7 +252,8 @@
         renderDayList(todayStr);
     }
 
-    document.getElementById('calPrevBtn').addEventListener('click', function () {
+    prevBtn.addEventListener('click', function () {
+        if (prevBtn.disabled) return;
         viewMonth--;
         if (viewMonth < 0) { viewMonth = 11; viewYear--; }
         render();
@@ -286,6 +310,17 @@
                 <input id="schedTime" type="time" value="10:00">
             </div>
             <div>
+                <label for="schedDuration">Duration</label>
+                <select id="schedDuration" class="form-select">
+                    <option value="15">15 minutes</option>
+                    <option value="30">30 minutes</option>
+                    <option value="45">45 minutes</option>
+                    <option value="60" selected>1 hour</option>
+                    <option value="90">1.5 hours</option>
+                    <option value="120">2 hours</option>
+                </select>
+            </div>
+            <div>
                 <label for="schedStatus">Status</label>
                 <select id="schedStatus" class="form-select">
                     <option value="Scheduled">Scheduled</option>
@@ -326,6 +361,17 @@
                 <input id="editIvTime" type="time">
             </div>
             <div>
+                <label for="editIvDuration">Duration</label>
+                <select id="editIvDuration" class="form-select">
+                    <option value="15">15 minutes</option>
+                    <option value="30">30 minutes</option>
+                    <option value="45">45 minutes</option>
+                    <option value="60">1 hour</option>
+                    <option value="90">1.5 hours</option>
+                    <option value="120">2 hours</option>
+                </select>
+            </div>
+            <div>
                 <label for="editIvStatus">Status</label>
                 <select id="editIvStatus" class="form-select">
                     {% for ivs in interview_schedule_statuses %}
@@ -358,16 +404,16 @@
                 </td>
                 <td>{{ iv.position or '—' }}</td>
                 <td>{{ iv.interviewer or '—' }}</td>
-                <td>{{ iv.interview_date.strftime('%Y-%m-%d') if iv.interview_date else '—' }}{{ ' ' + iv.interview_time if iv.interview_time else '' }}</td>
+                <td>{{ iv.interview_date.strftime('%Y-%m-%d') if iv.interview_date else '—' }}{{ ' ' + iv.interview_time if iv.interview_time else '' }} <span class="muted small">({{ iv.duration_minutes or 60 }} min)</span></td>
                 <td><span class="role-badge">{{ iv.status }}</span></td>
                 <td>
                     {% if iv.invite_status == 'Sent' and iv.teams_join_url %}
                     <a class="button secondary" style="padding:4px 12px;font-size:0.8rem;" href="{{ iv.teams_join_url }}" target="_blank" rel="noopener">&#128222; Join</a>
                     {% else %}
                     <span class="muted small">{{ iv.invite_status or 'Not Sent' }}</span>
+                    {% endif %}
                     {% if can_write('update_interview_status') %}
                     <button type="button" class="button secondary resend-invite-btn" style="padding:4px 10px;font-size:0.75rem;margin-left:4px;" data-id="{{ iv.id }}">Resend</button>
-                    {% endif %}
                     {% endif %}
                 </td>
                 <td>
@@ -379,6 +425,7 @@
                             data-interviewer-email="{{ iv.interviewer_email or '' }}"
                             data-date="{{ iv.interview_date.strftime('%Y-%m-%d') if iv.interview_date else '' }}"
                             data-time="{{ iv.interview_time or '' }}"
+                            data-duration="{{ iv.duration_minutes or 60 }}"
                             data-status="{{ iv.status }}">Edit</button>
                     {% endif %}
                 </td>
@@ -535,6 +582,18 @@
         });
     }
 
+    // Interviews are a real-time event — scheduling one in the past isn't a
+    // real interview, so both the new-schedule and edit date pickers are
+    // floored at today (today itself and any future date stay selectable).
+    (function () {
+        var _t = new Date();
+        var _todayStr = _t.getFullYear() + '-' + String(_t.getMonth() + 1).padStart(2, '0') + '-' + String(_t.getDate()).padStart(2, '0');
+        var _schedDate = document.getElementById('schedDate');
+        var _editIvDate = document.getElementById('editIvDate');
+        if (_schedDate) _schedDate.min = _todayStr;
+        if (_editIvDate) _editIvDate.min = _todayStr;
+    })();
+
     // Schedule Interview mini-form
     var showBtn = document.getElementById('showScheduleBtn');
     var wrap = document.getElementById('scheduleFormWrap');
@@ -565,6 +624,7 @@
             var interviewerEmail = document.getElementById('schedInterviewerEmail').value.trim();
             var date = document.getElementById('schedDate').value;
             var time = document.getElementById('schedTime').value;
+            var duration = document.getElementById('schedDuration').value;
             var status = document.getElementById('schedStatus').value;
             if (!resumeId || !interviewer || !date) {
                 msg.textContent = 'Please select a candidate, interviewer, and date.';
@@ -584,7 +644,7 @@
                 body: JSON.stringify({
                     resume_id: parseInt(resumeId), interviewer: interviewer,
                     interviewer_email: interviewerEmail, interview_date: date,
-                    interview_time: time, status: status
+                    interview_time: time, duration_minutes: parseInt(duration), status: status
                 })
             }).then(function (r) { return r.json(); }).then(function (d) {
                 if (d.ok) {
@@ -634,6 +694,7 @@
             document.getElementById('editIvInterviewerEmail').value = btn.getAttribute('data-interviewer-email') || '';
             document.getElementById('editIvDate').value = btn.getAttribute('data-date') || '';
             document.getElementById('editIvTime').value = btn.getAttribute('data-time') || '';
+            document.getElementById('editIvDuration').value = btn.getAttribute('data-duration') || '60';
             document.getElementById('editIvStatus').value = btn.getAttribute('data-status') || 'Scheduled';
             editMsg.style.display = 'none';
             editWrap.style.display = 'block';
@@ -651,6 +712,7 @@
             var interviewerEmail = document.getElementById('editIvInterviewerEmail').value.trim();
             var date = document.getElementById('editIvDate').value;
             var time = document.getElementById('editIvTime').value;
+            var duration = document.getElementById('editIvDuration').value;
             var status = document.getElementById('editIvStatus').value;
             if (!interviewer || !date) {
                 editMsg.textContent = 'Please enter an interviewer and date.';
@@ -669,7 +731,8 @@
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
                     interviewer: interviewer, interviewer_email: interviewerEmail,
-                    interview_date: date, interview_time: time, status: status
+                    interview_date: date, interview_time: time,
+                    duration_minutes: parseInt(duration), status: status
                 })
             }).then(function (r) { return r.json(); }).then(function (d) {
                 if (d.ok) {
