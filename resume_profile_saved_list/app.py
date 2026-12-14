@@ -17546,11 +17546,16 @@ def _get_google_calendar_token(impersonate_email):
 def _google_calendar_list_events(impersonate_email, time_min_dt, time_max_dt):
     """Returns raw Google Calendar event dicts from one recruiter's primary
     calendar whose start falls in [time_min_dt, time_max_dt] (both
-    timezone-aware datetimes), or [] on any failure / not configured —
-    never raises, same best-effort contract as every Graph helper above."""
+    timezone-aware datetimes). Never raises — on any failure / not
+    configured, returns None rather than [], so a caller that wants to
+    clean up events that disappeared from the source calendar (see
+    _external_calendar_sync_worker_pass) can tell "fetched successfully,
+    genuinely zero events" (the real [] case) apart from "couldn't check
+    this time" and not mistake an API hiccup for the recruiter having
+    deleted every one of their interviews."""
     token = _get_google_calendar_token(impersonate_email)
     if not token:
-        return []
+        return None
     try:
         resp = requests.get(
             "https://www.googleapis.com/calendar/v3/calendars/primary/events",
@@ -17567,16 +17572,21 @@ def _google_calendar_list_events(impersonate_email, time_min_dt, time_max_dt):
         return resp.json().get("items", [])
     except Exception as e:
         logger.warning(f"_google_calendar_list_events failed for {impersonate_email}: {e}")
-        return []
+        return None
 
 
 def _graph_calendar_list_events(user_object_id, time_min_dt, time_max_dt):
     """Returns raw Microsoft Graph calendar event dicts from one recruiter's
-    own Outlook calendar whose start falls in [time_min_dt, time_max_dt], or
-    [] on any failure / not configured — same best-effort contract as every
-    other Graph helper here. Uses the Calendars.ReadWrite application
-    permission already granted for Teams meeting invites (see
-    AZURE_SETUP.md) — no separate approval needed for this.
+    own Outlook calendar whose start falls in [time_min_dt, time_max_dt].
+    Never raises — on any failure / not configured, returns None rather
+    than [], so a caller that wants to clean up events that disappeared
+    from the source calendar (see _external_calendar_sync_worker_pass) can
+    tell "fetched successfully, genuinely zero events" (the real [] case)
+    apart from "couldn't check this time" and not mistake an API hiccup for
+    the recruiter having deleted every one of their interviews. Uses the
+    Calendars.ReadWrite application permission already granted for Teams
+    meeting invites (see AZURE_SETUP.md) — no separate approval needed for
+    this.
 
     Addressed by the recruiter's Microsoft object id (azure_oid, captured on
     their first SSO login — see the SSO callback) rather than by email:
@@ -17592,7 +17602,7 @@ def _graph_calendar_list_events(user_object_id, time_min_dt, time_max_dt):
     Calendar path."""
     token = _get_graph_token()
     if not token or not user_object_id:
-        return []
+        return None
     try:
         resp = requests.get(
             f"https://graph.microsoft.com/v1.0/users/{user_object_id}/calendarView",
@@ -17612,7 +17622,7 @@ def _graph_calendar_list_events(user_object_id, time_min_dt, time_max_dt):
         return resp.json().get("value", [])
     except Exception as e:
         logger.warning(f"_graph_calendar_list_events failed for user_object_id={user_object_id}: {e}")
-        return []
+        return None
 
 
 def ensure_external_interview_events_table(conn):
@@ -17682,10 +17692,20 @@ def _external_calendar_record_event(
         current = _split_emails(existing["recruiter_emails"])
         if recruiter_identifier not in current:
             current.append(recruiter_identifier)
-            conn.execute(
-                "UPDATE external_interview_event SET recruiter_emails = %s WHERE id = %s",
-                (", ".join(current), existing["id"]),
-            )
+        # Keep this row current if the recruiter edited the event after it
+        # was first synced (changed its time, renamed it, etc.) — refreshing
+        # on every pass is what makes an edit actually show up here, not
+        # just the first-seen snapshot.
+        conn.execute(
+            """
+            UPDATE external_interview_event
+            SET recruiter_emails = %s, resume_id = %s, candidate_label = %s,
+                title = %s, start_at = %s, end_at = %s, meet_link = %s
+            WHERE id = %s
+            """,
+            (", ".join(current), resume_id, candidate_label, title,
+             start_dt, end_dt, meet_link, existing["id"]),
+        )
         return
 
     conn.execute(
@@ -17698,6 +17718,33 @@ def _external_calendar_record_event(
         (source, ical_uid, recruiter_identifier, resume_id, candidate_label,
          title, start_dt, end_dt, meet_link),
     )
+
+
+def _external_calendar_cleanup_stale(conn, source, time_min, time_max, fetched_ok, seen_uids):
+    """Removes external_interview_event rows for one source whose
+    underlying calendar event has disappeared since it was last synced —
+    deleted outright, or edited into something that no longer matches
+    EXTERNAL_INTERVIEW_TITLE_KEYWORDS. Without this, a deleted/renamed
+    event's old row sits here forever (until the 3-month housekeeping
+    delete), showing a stale duplicate-looking entry alongside whatever
+    replaced it.
+
+    Only deletes a row when EVERY recruiter attributed to it was
+    successfully checked this pass (in fetched_ok) — if even one of
+    several panelists' calendars failed to fetch this time, the row is
+    left alone rather than risk wiping out a real interview over a
+    transient API failure. fetched_ok and seen_uids are built by the
+    caller from only the recruiters whose list_events call returned a
+    list, not None (see _external_calendar_sync_worker_pass)."""
+    rows = conn.execute(
+        "SELECT id, ical_uid, recruiter_emails FROM external_interview_event "
+        "WHERE source = %s AND start_at BETWEEN %s AND %s",
+        (source, time_min, time_max),
+    ).fetchall()
+    for row in rows:
+        recruiters = _split_emails(row["recruiter_emails"])
+        if recruiters and all(r in fetched_ok for r in recruiters) and row["ical_uid"] not in seen_uids:
+            conn.execute("DELETE FROM external_interview_event WHERE id = %s", (row["id"],))
 
 
 def _external_calendar_sync_worker_pass():
@@ -17746,12 +17793,20 @@ def _external_calendar_sync_worker_pass():
         outlook_recruiters = conn.execute(
             "SELECT email, azure_oid FROM app_user WHERE is_active = TRUE AND azure_oid IS NOT NULL"
         ).fetchall()
+        outlook_fetched_ok, outlook_seen_uids = set(), set()
         for rec in outlook_recruiters:
-            for ev in _graph_calendar_list_events(rec["azure_oid"], time_min, time_max):
+            identifier = rec["email"] or rec["azure_oid"]
+            events = _graph_calendar_list_events(rec["azure_oid"], time_min, time_max)
+            if events is None:
+                continue  # couldn't check this recruiter this pass — leave their existing rows alone
+            outlook_fetched_ok.add(identifier)
+            for ev in events:
                 title = ev.get("subject") or ""
                 start_raw = (ev.get("start") or {}).get("dateTime")
                 end_raw = (ev.get("end") or {}).get("dateTime")
                 ical_uid = ev.get("iCalUId")
+                if ical_uid:
+                    outlook_seen_uids.add(ical_uid)
                 if not start_raw:
                     continue  # all-day event (no specific time) or malformed — skip
                 # Prefer: outlook.timezone="UTC" (set in _graph_calendar_list_events)
@@ -17763,21 +17818,31 @@ def _external_calendar_sync_worker_pass():
                 )
                 meet_link = (ev.get("onlineMeeting") or {}).get("joinUrl") or ev.get("webLink") or ""
                 _external_calendar_record_event(
-                    conn, "outlook_calendar", rec["email"] or rec["azure_oid"], title,
+                    conn, "outlook_calendar", identifier, title,
                     start_dt, end_dt, ical_uid, meet_link, candidates, own_schedule_keys,
                 )
+        _external_calendar_cleanup_stale(
+            conn, "outlook_calendar", time_min, time_max, outlook_fetched_ok, outlook_seen_uids
+        )
 
         # Google Calendar — addressed by email via domain-wide delegation.
         if _load_google_service_account():
             google_recruiters = conn.execute(
                 "SELECT email FROM app_user WHERE is_active = TRUE AND email <> ''"
             ).fetchall()
+            google_fetched_ok, google_seen_uids = set(), set()
             for rec in google_recruiters:
-                for ev in _google_calendar_list_events(rec["email"], time_min, time_max):
+                events = _google_calendar_list_events(rec["email"], time_min, time_max)
+                if events is None:
+                    continue  # couldn't check this recruiter this pass — leave their existing rows alone
+                google_fetched_ok.add(rec["email"])
+                for ev in events:
                     title = ev.get("summary") or ""
                     start_raw = (ev.get("start") or {}).get("dateTime")
                     end_raw = (ev.get("end") or {}).get("dateTime")
                     ical_uid = ev.get("iCalUID") or ev.get("id")
+                    if ical_uid:
+                        google_seen_uids.add(ical_uid)
                     if not start_raw:
                         continue  # all-day event (no specific time) or malformed — skip
                     start_dt = datetime.fromisoformat(start_raw.replace("Z", "+00:00"))
@@ -17790,6 +17855,9 @@ def _external_calendar_sync_worker_pass():
                         start_dt, end_dt, ical_uid, ev.get("hangoutLink") or "",
                         candidates, own_schedule_keys,
                     )
+            _external_calendar_cleanup_stale(
+                conn, "google_calendar", time_min, time_max, google_fetched_ok, google_seen_uids
+            )
 
         # Housekeeping: drop synced events that have aged out of the
         # dashboard's own 3-month lookback window so this table doesn't grow
