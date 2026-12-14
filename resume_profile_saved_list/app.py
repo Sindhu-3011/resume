@@ -17614,7 +17614,7 @@ def _graph_calendar_list_events(user_object_id, time_min_dt, time_max_dt):
                 "startDateTime": time_min_dt.strftime("%Y-%m-%dT%H:%M:%S"),
                 "endDateTime": time_max_dt.strftime("%Y-%m-%dT%H:%M:%S"),
                 "$top": 250,
-                "$select": "subject,start,end,iCalUId,onlineMeeting,webLink",
+                "$select": "subject,start,end,iCalUId,onlineMeeting,webLink,isCancelled",
             },
             timeout=20,
         )
@@ -17801,6 +17801,12 @@ def _external_calendar_sync_worker_pass():
                 continue  # couldn't check this recruiter this pass — leave their existing rows alone
             outlook_fetched_ok.add(identifier)
             for ev in events:
+                if ev.get("isCancelled"):
+                    # A cancelled meeting still comes back from Graph (not
+                    # removed from the organizer's own calendarView) — treat
+                    # it as gone rather than "seen" so the stale-cleanup
+                    # pass below removes any row already synced for it.
+                    continue
                 title = ev.get("subject") or ""
                 start_raw = (ev.get("start") or {}).get("dateTime")
                 end_raw = (ev.get("end") or {}).get("dateTime")
@@ -17837,6 +17843,12 @@ def _external_calendar_sync_worker_pass():
                     continue  # couldn't check this recruiter this pass — leave their existing rows alone
                 google_fetched_ok.add(rec["email"])
                 for ev in events:
+                    if ev.get("status") == "cancelled":
+                        # A cancelled event still comes back from the API —
+                        # treat it as gone rather than "seen" so the
+                        # stale-cleanup pass below removes any row already
+                        # synced for it (same as Outlook's isCancelled).
+                        continue
                     title = ev.get("summary") or ""
                     start_raw = (ev.get("start") or {}).get("dateTime")
                     end_raw = (ev.get("end") or {}).get("dateTime")
