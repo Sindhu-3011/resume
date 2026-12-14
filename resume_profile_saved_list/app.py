@@ -10808,7 +10808,7 @@ def dashboard():
         ensure_external_interview_events_table(conn)
         external_cal_rows = conn.execute(
             """
-            SELECT start_at, candidate_label, title, recruiter_emails
+            SELECT start_at, candidate_label, title, recruiter_emails, source
             FROM external_interview_event
             WHERE start_at >= NOW() - INTERVAL '3 months'
             ORDER BY start_at
@@ -10876,7 +10876,7 @@ def dashboard():
             "position": "—",
             "interviewer": r["recruiter_emails"] or "—",
             "status": "External",
-            "source": "google_calendar",
+            "source": r["source"],
         }
         for r in external_cal_rows
     )
@@ -17570,6 +17570,51 @@ def _google_calendar_list_events(impersonate_email, time_min_dt, time_max_dt):
         return []
 
 
+def _graph_calendar_list_events(user_object_id, time_min_dt, time_max_dt):
+    """Returns raw Microsoft Graph calendar event dicts from one recruiter's
+    own Outlook calendar whose start falls in [time_min_dt, time_max_dt], or
+    [] on any failure / not configured — same best-effort contract as every
+    other Graph helper here. Uses the Calendars.ReadWrite application
+    permission already granted for Teams meeting invites (see
+    AZURE_SETUP.md) — no separate approval needed for this.
+
+    Addressed by the recruiter's Microsoft object id (azure_oid, captured on
+    their first SSO login — see the SSO callback) rather than by email:
+    Graph's /users/{id} path needs an id or userPrincipalName, and this
+    app's stored "email" for a user isn't reliably either one (see the
+    .onmicrosoft.com fallback noted on _ensure_azure_oid_col). A recruiter
+    who has never logged in via SSO has no azure_oid yet and is simply
+    skipped — there's no other reliable way to address their calendar.
+
+    The Prefer header pins Graph's returned start/end times to UTC
+    (otherwise it defaults to the mailbox's own configured timezone),
+    keeping this on the same naive-UTC-string parsing as the Google
+    Calendar path."""
+    token = _get_graph_token()
+    if not token or not user_object_id:
+        return []
+    try:
+        resp = requests.get(
+            f"https://graph.microsoft.com/v1.0/users/{user_object_id}/calendarView",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Prefer": 'outlook.timezone="UTC"',
+            },
+            params={
+                "startDateTime": time_min_dt.strftime("%Y-%m-%dT%H:%M:%S"),
+                "endDateTime": time_max_dt.strftime("%Y-%m-%dT%H:%M:%S"),
+                "$top": 250,
+                "$select": "subject,start,end,iCalUId,onlineMeeting,webLink",
+            },
+            timeout=20,
+        )
+        resp.raise_for_status()
+        return resp.json().get("value", [])
+    except Exception as e:
+        logger.warning(f"_graph_calendar_list_events failed for user_object_id={user_object_id}: {e}")
+        return []
+
+
 def ensure_external_interview_events_table(conn):
     """Interviews discovered by scanning recruiters' own Google Calendars
     (see _external_calendar_sync_worker_pass) rather than scheduled through
@@ -17603,33 +17648,83 @@ _EXTERNAL_CALENDAR_SYNC_POLL_SECONDS = 900  # 15 min — far less time-critical 
 _EXTERNAL_CALENDAR_SYNC_WINDOW = (timedelta(days=7), timedelta(days=45))  # look back 7 days, ahead 45 days
 
 
+def _external_calendar_record_event(
+    conn, source, recruiter_identifier, title, start_dt, end_dt, ical_uid, meet_link,
+    candidates, own_schedule_keys,
+):
+    """Shared by both the Google Calendar and Outlook calendar sync loops in
+    _external_calendar_sync_worker_pass — everything past "we have one
+    normalized calendar event" is identical regardless of source: the
+    keyword filter, candidate-name resolution, own-schedule dedup, and the
+    cross-recruiter upsert keyed on (source, ical_uid). See that function's
+    docstring for why each of these dedup layers exists."""
+    if not any(kw in title.lower() for kw in EXTERNAL_INTERVIEW_TITLE_KEYWORDS):
+        return
+    if not ical_uid:
+        return  # malformed event — skip
+
+    resume_id, candidate_label = None, title
+    for c in candidates:
+        if c["full_name"].lower() in title.lower():
+            resume_id, candidate_label = c["id"], c["full_name"]
+            break
+
+    interview_date_ist = (start_dt + INTERVIEW_TIME_ZONE_OFFSET).date()
+    if resume_id and (resume_id, interview_date_ist) in own_schedule_keys:
+        return
+
+    existing = conn.execute(
+        "SELECT id, recruiter_emails FROM external_interview_event "
+        "WHERE source = %s AND ical_uid = %s",
+        (source, ical_uid),
+    ).fetchone()
+    if existing:
+        current = _split_emails(existing["recruiter_emails"])
+        if recruiter_identifier not in current:
+            current.append(recruiter_identifier)
+            conn.execute(
+                "UPDATE external_interview_event SET recruiter_emails = %s WHERE id = %s",
+                (", ".join(current), existing["id"]),
+            )
+        return
+
+    conn.execute(
+        """
+        INSERT INTO external_interview_event
+            (source, ical_uid, recruiter_emails, resume_id, candidate_label,
+             title, start_at, end_at, meet_link)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+        """,
+        (source, ical_uid, recruiter_identifier, resume_id, candidate_label,
+         title, start_dt, end_dt, meet_link),
+    )
+
+
 def _external_calendar_sync_worker_pass():
     """One pass of discovering interviews recruiters scheduled directly in
-    their own Google Calendar instead of through this app's "Schedule
-    Interview" flow, and storing them in external_interview_event so the
-    dashboard calendar can show them too (see the dashboard() route).
+    their own Outlook or Google Calendar instead of through this app's
+    "Schedule Interview" flow, and storing them in external_interview_event
+    so the dashboard calendar can show them too (see the dashboard()
+    route). Most recruiters here actually schedule via Outlook, not Google
+    Calendar — the Outlook path below is the one that matters day to day;
+    Google Calendar sync runs alongside it for recruiters who do use it.
 
     Dedup has two layers, both required by the "no duplicate entries"
-    requirement:
+    requirement, applied identically for both sources by
+    _external_calendar_record_event:
       1. Cross-recruiter: the same meeting invite appears once per invited
-         recruiter's own calendar (each with its own Google event "id"
-         scoped to that calendar, but sharing one iCalUID) — collapsed by
-         the UNIQUE(source, ical_uid) upsert below into one row, merely
-         appending to that row's recruiter_emails on a repeat sighting.
+         recruiter's own calendar (each with its own calendar-scoped event
+         id, but sharing one iCalUID/iCalUId) — collapsed by the
+         UNIQUE(source, ical_uid) upsert into one row, merely appending to
+         that row's recruiter_emails on a repeat sighting.
       2. Against this app's own records: if the event's candidate resolves
          to a resume AND this app already has an interview_schedule row for
          that candidate on the same date, the event is just this app's own
          Teams invite showing up in the recruiter's calendar — skipped
          entirely rather than stored as a second, redundant entry.
     """
-    sa = _load_google_service_account()
-    if not sa:
-        return
     with db_conn() as conn:
         ensure_external_interview_events_table(conn)
-        recruiters = conn.execute(
-            "SELECT email FROM app_user WHERE is_active = TRUE AND email <> ''"
-        ).fetchall()
         candidates = conn.execute(
             "SELECT id, full_name FROM resume WHERE full_name <> ''"
         ).fetchall()
@@ -17645,60 +17740,56 @@ def _external_calendar_sync_worker_pass():
         back, ahead = _EXTERNAL_CALENDAR_SYNC_WINDOW
         time_min, time_max = now_utc - back, now_utc + ahead
 
-        for rec in recruiters:
-            for ev in _google_calendar_list_events(rec["email"], time_min, time_max):
-                title = ev.get("summary") or ""
-                if not any(kw in title.lower() for kw in EXTERNAL_INTERVIEW_TITLE_KEYWORDS):
-                    continue
+        # Outlook — addressed by azure_oid (captured on SSO login), which is
+        # why only recruiters who've logged in via Microsoft SSO at least
+        # once are covered here; see _graph_calendar_list_events.
+        outlook_recruiters = conn.execute(
+            "SELECT email, azure_oid FROM app_user WHERE is_active = TRUE AND azure_oid IS NOT NULL"
+        ).fetchall()
+        for rec in outlook_recruiters:
+            for ev in _graph_calendar_list_events(rec["azure_oid"], time_min, time_max):
+                title = ev.get("subject") or ""
                 start_raw = (ev.get("start") or {}).get("dateTime")
                 end_raw = (ev.get("end") or {}).get("dateTime")
-                ical_uid = ev.get("iCalUID") or ev.get("id")
-                if not start_raw or not ical_uid:
+                ical_uid = ev.get("iCalUId")
+                if not start_raw:
                     continue  # all-day event (no specific time) or malformed — skip
-                start_dt = datetime.fromisoformat(start_raw.replace("Z", "+00:00"))
+                # Prefer: outlook.timezone="UTC" (set in _graph_calendar_list_events)
+                # means these are naive UTC strings, not "Z"-suffixed.
+                start_dt = datetime.fromisoformat(start_raw).replace(tzinfo=timezone.utc)
                 end_dt = (
-                    datetime.fromisoformat(end_raw.replace("Z", "+00:00"))
+                    datetime.fromisoformat(end_raw).replace(tzinfo=timezone.utc)
                     if end_raw else start_dt
                 )
-
-                resume_id, candidate_label = None, title
-                for c in candidates:
-                    if c["full_name"].lower() in title.lower():
-                        resume_id, candidate_label = c["id"], c["full_name"]
-                        break
-
-                interview_date_ist = (start_dt + INTERVIEW_TIME_ZONE_OFFSET).date()
-                if resume_id and (resume_id, interview_date_ist) in own_schedule_keys:
-                    continue
-
-                existing = conn.execute(
-                    "SELECT id, recruiter_emails FROM external_interview_event "
-                    "WHERE source = 'google_calendar' AND ical_uid = %s",
-                    (ical_uid,),
-                ).fetchone()
-                if existing:
-                    current = _split_emails(existing["recruiter_emails"])
-                    if rec["email"] not in current:
-                        current.append(rec["email"])
-                        conn.execute(
-                            "UPDATE external_interview_event SET recruiter_emails = %s "
-                            "WHERE id = %s",
-                            (", ".join(current), existing["id"]),
-                        )
-                    continue
-
-                conn.execute(
-                    """
-                    INSERT INTO external_interview_event
-                        (source, ical_uid, recruiter_emails, resume_id, candidate_label,
-                         title, start_at, end_at, meet_link)
-                    VALUES ('google_calendar', %s, %s, %s, %s, %s, %s, %s, %s)
-                    """,
-                    (
-                        ical_uid, rec["email"], resume_id, candidate_label, title,
-                        start_dt, end_dt, ev.get("hangoutLink") or "",
-                    ),
+                meet_link = (ev.get("onlineMeeting") or {}).get("joinUrl") or ev.get("webLink") or ""
+                _external_calendar_record_event(
+                    conn, "outlook_calendar", rec["email"] or rec["azure_oid"], title,
+                    start_dt, end_dt, ical_uid, meet_link, candidates, own_schedule_keys,
                 )
+
+        # Google Calendar — addressed by email via domain-wide delegation.
+        if _load_google_service_account():
+            google_recruiters = conn.execute(
+                "SELECT email FROM app_user WHERE is_active = TRUE AND email <> ''"
+            ).fetchall()
+            for rec in google_recruiters:
+                for ev in _google_calendar_list_events(rec["email"], time_min, time_max):
+                    title = ev.get("summary") or ""
+                    start_raw = (ev.get("start") or {}).get("dateTime")
+                    end_raw = (ev.get("end") or {}).get("dateTime")
+                    ical_uid = ev.get("iCalUID") or ev.get("id")
+                    if not start_raw:
+                        continue  # all-day event (no specific time) or malformed — skip
+                    start_dt = datetime.fromisoformat(start_raw.replace("Z", "+00:00"))
+                    end_dt = (
+                        datetime.fromisoformat(end_raw.replace("Z", "+00:00"))
+                        if end_raw else start_dt
+                    )
+                    _external_calendar_record_event(
+                        conn, "google_calendar", rec["email"], title,
+                        start_dt, end_dt, ical_uid, ev.get("hangoutLink") or "",
+                        candidates, own_schedule_keys,
+                    )
 
         # Housekeeping: drop synced events that have aged out of the
         # dashboard's own 3-month lookback window so this table doesn't grow

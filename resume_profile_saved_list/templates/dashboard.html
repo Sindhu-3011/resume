@@ -202,9 +202,12 @@
         items.forEach(function (e) {
             var row = document.createElement('div');
             row.className = 'cal-day-item';
-            var syncedBadge = e.source === 'google_calendar'
-                ? ' <span class="role-badge" style="background:#4285F4;color:#fff;" title="Found in a recruiter\'s own Google Calendar, not scheduled through this app">Synced &middot; Google Calendar</span>'
-                : '';
+            var syncedBadge = '';
+            if (e.source === 'google_calendar') {
+                syncedBadge = ' <span class="role-badge" style="background:#4285F4;color:#fff;" title="Found in a recruiter\'s own Google Calendar, not scheduled through this app">Synced &middot; Google Calendar</span>';
+            } else if (e.source === 'outlook_calendar') {
+                syncedBadge = ' <span class="role-badge" style="background:#0078D4;color:#fff;" title="Found in a recruiter\'s own Outlook Calendar, not scheduled through this app">Synced &middot; Outlook</span>';
+            }
             row.innerHTML = '<strong>' + e.candidate + '</strong> &mdash; ' + e.position +
                 '<br><span class="muted">Interviewer: ' + e.interviewer + ' &middot; <span class="role-badge">' + e.status + '</span>' + syncedBadge + '</span>';
             dayList.appendChild(row);
