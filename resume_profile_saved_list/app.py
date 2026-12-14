@@ -18087,7 +18087,7 @@ def _send_teams_interview_invite(interview_id):
         return {"status": "Failed", "join_url": None, "error": "Unexpected error"}
 
 
-def _send_email(to_addr, subject, body, reply_to=None):
+def _send_email(to_addr, subject, body, reply_to=None, html=False):
     """Stdlib-only (no new dependency). If SMTP_HOST is unset (the default
     — this app has no mail relay configured anywhere), logs the message
     instead of attempting a real send, so this feature is fully testable
@@ -18109,7 +18109,7 @@ def _send_email(to_addr, subject, body, reply_to=None):
         logger.info(f"[DEV MODE — no SMTP_HOST configured] Email to {to_addr}: {subject}\n{body}")
         return
     try:
-        msg = MIMEText(body)
+        msg = MIMEText(body, "html" if html else "plain")
         msg["Subject"] = subject
         msg["From"] = SMTP_FROM_EMAIL
         msg["To"] = to_addr
@@ -18195,30 +18195,50 @@ def _interview_background_worker_pass():
                 if recipients:
                     time_str = start_ist.strftime("%I:%M %p").lstrip("0") + " IST"
                     subject = f"Reminder: Interview with {row['full_name']} starts soon"
-                    join_line = (
-                        f"Join link: {row['teams_join_url']}\n\n"
+                    join_button = (
+                        f"""<div style="margin-top:22px;">
+      <a href="{row['teams_join_url']}" style="background:#1e3a8a;color:#ffffff;text-decoration:none;padding:12px 22px;border-radius:6px;font-weight:600;font-size:14px;display:inline-block;">Join Microsoft Teams Meeting</a>
+    </div>"""
                         if row["teams_join_url"]
-                        else "Check the Hiring Dashboard for the Microsoft Teams join link.\n\n"
+                        else '<p style="font-size:14px;color:#1f2937;margin:16px 0 0;">Check the Hiring Dashboard for the Microsoft Teams join link.</p>'
                     )
-                    scheduled_by_line = (
-                        f"Scheduled by: {row['scheduler_name'] or row['scheduler_email']} "
-                        f"({row['scheduler_email']})\n\n"
+                    scheduled_by_row = (
+                        f"""<tr><td style="padding:6px 0;width:130px;color:#6b7280;font-weight:600;">Scheduled by</td>"""
+                        f"""<td style="padding:6px 0;">{row['scheduler_name'] or row['scheduler_email']} ({row['scheduler_email']})</td></tr>"""
                         if row["scheduler_email"]
                         else ""
                     )
-                    body = (
-                        f"This is a reminder that the interview with {row['full_name']} "
-                        f"is scheduled to start at {time_str} (in about "
-                        f"{INTERVIEW_REMINDER_LEAD_MINUTES} minutes).\n\n"
-                        f"{join_line}"
-                        f"{scheduled_by_line}"
-                    )
+                    # Same branded look as the interview-scheduled invite email
+                    # (_send_teams_interview_invite) — kept visually consistent
+                    # rather than this reminder looking like a different,
+                    # less-trustworthy automated message.
+                    body = f"""
+<div style="font-family:'Segoe UI',Arial,sans-serif;max-width:560px;">
+  <div style="background:#1e3a8a;padding:16px 24px;border-radius:8px 8px 0 0;">
+    <span style="color:#ffffff;font-size:18px;font-weight:600;">Interview Starting Soon</span>
+  </div>
+  <div style="border:1px solid #e2e8f0;border-top:none;border-radius:0 0 8px 8px;padding:24px;">
+    <p style="font-size:15px;color:#1f2937;margin:0 0 16px;">
+      This is a reminder that your interview is scheduled to start in about {INTERVIEW_REMINDER_LEAD_MINUTES} minutes.
+    </p>
+    <table style="width:100%;border-collapse:collapse;font-size:14px;color:#1f2937;">
+      <tr><td style="padding:6px 0;width:130px;color:#6b7280;font-weight:600;">Candidate</td><td style="padding:6px 0;">{row['full_name']}</td></tr>
+      <tr><td style="padding:6px 0;color:#6b7280;font-weight:600;">Time</td><td style="padding:6px 0;">{time_str}</td></tr>
+      {scheduled_by_row}
+    </table>
+    {join_button}
+    <p style="font-size:12.5px;color:#9ca3af;margin:20px 0 0;">
+      This is an automated reminder from TalentEdge AI. Please contact your recruiter if you need to reschedule.
+    </p>
+  </div>
+</div>
+"""
                     # Still physically sent from the one shared SMTP_FROM_EMAIL
                     # mailbox (see _send_email), but Reply-To routes any reply
                     # straight to whoever actually scheduled this interview,
                     # not to that shared mailbox.
                     for addr in recipients:
-                        _send_email(addr, subject, body, reply_to=row["scheduler_email"])
+                        _send_email(addr, subject, body, reply_to=row["scheduler_email"], html=True)
                 conn.execute(
                     "UPDATE interview_schedule SET reminder_sent = TRUE WHERE id = %s", (row["id"],)
                 )
