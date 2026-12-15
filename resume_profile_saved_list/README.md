@@ -6,8 +6,8 @@ A Flask web app for uploading, parsing, and managing candidate resume profiles. 
 
 - **Resume Upload** — Upload PDF and DOCX files; raw originals are preserved
 - **Auto-Parsing** — Extracts name, email, phone, LinkedIn, location, summary, skills, experience, education, certifications, and projects
-- **Resume Intelligence (AI parsing)** — Uses a local [Ollama](https://ollama.com) model (e.g., `resume-expert`, `llama3.2`) to intelligently extract data, with special handling for 2-column layouts
-- **2-Column Layout Support** — Intelligently handles multi-column resume formats by using Ollama to clean up mixed sections
+- **Resume Intelligence (AI parsing)** — Uses the OpenAI (ChatGPT) API (default `gpt-4o-mini`) to intelligently extract data, with special handling for 2-column layouts
+- **2-Column Layout Support** — Intelligently handles multi-column resume formats by using the LLM to clean up mixed sections
 - **Smart Section Cleanup** — Removes personal info fields mixed into education/experience sections from PDF extraction artifacts
 - **Export Options** — Download resume as PDF or extract data as JSON
 - **Optional OCR** — Falls back to EasyOCR for image-based or scanned PDFs
@@ -28,14 +28,14 @@ A Flask web app for uploading, parsing, and managing candidate resume profiles. 
 | PDF extraction | PyPDF2, pdfplumber, PyMuPDF |
 | DOCX extraction | python-docx |
 | OCR (optional) | EasyOCR + PyMuPDF |
-| AI parsing (optional) | Ollama (local LLM, e.g. `llama3.2:latest`) |
+| AI parsing / matching | OpenAI API (`gpt-4o-mini` by default, configurable) |
 | Config | python-dotenv |
 
 ## Prerequisites
 
 - Python 3.10+
 - PostgreSQL 13+ running locally (or a remote instance)
-- [Ollama](https://ollama.com) — optional, only needed for the "Resume Intelligence" AI parse mode
+- An [OpenAI API key](https://platform.openai.com/api-keys) — needed for the "Resume Intelligence" AI parse mode and AI matching
 
 ## Setup
 
@@ -70,36 +70,19 @@ This includes:
 pip install easyocr
 ```
 
-The AI parser talks to Ollama over HTTP using only the standard library, so no extra
-Python package is required for it.
+The AI features call the OpenAI API over HTTPS using only the standard library, so no extra
+Python package is required for them.
 
-### 3. (Optional) Set up Ollama for AI parsing
+### 3. Configure the OpenAI API
 
-The "Resume Intelligence" parse mode runs a local LLM through [Ollama](https://ollama.com).
-Quick Parse (the regex-based parser) works without it — this step is only needed if you want the AI-powered features.
+The "Resume Intelligence" parse mode, AI matching, interview questions and transcript analysis
+all use the OpenAI (ChatGPT) API. Quick Parse (the regex-based parser) works without it.
 
-1. Install Ollama from <https://ollama.com/download>
-2. Start the Ollama server:
+1. Create an API key at <https://platform.openai.com/api-keys>
+2. Put it in `.env` as `OPENAI_API_KEY` (see below). Never commit `.env`.
 
-   ```bash
-   ollama serve
-   ```
-
-3. Pull a model (choose one based on your hardware):
-
-   ```bash
-   # Best accuracy — fine-tuned for resume parsing (if available):
-   ollama pull resume-expert
-
-   # Recommended default — good balance of speed and accuracy:
-   ollama pull llama3.2:latest
-
-   # Higher accuracy — needs more VRAM/disk:
-   ollama pull deepseek-r1:8b
-   ```
-
-By default the app talks to Ollama at `http://localhost:11434` using the `llama3.2:latest`
-model. Override these via the `OLLAMA_*` environment variables.
+Every call is logged to `app.log` (`OpenAI request` / `OpenAI response` lines with model, token
+usage and timing).
 
 ### 4. Configure the database connection
 
@@ -109,13 +92,14 @@ A `.env` file is provided with defaults. Edit it if needed:
 DATABASE_URL=postgresql://postgres:postgres@localhost:5432/resume_profiles
 SECRET_KEY=your-secret-key-here
 
-# AI parsing settings (only used by "Resume Intelligence" mode)
-OLLAMA_BASE_URL=http://localhost:11434
-OLLAMA_TEXT_MODEL=llama3.2:latest
-OLLAMA_TEXT_TIMEOUT=60
+# OpenAI (ChatGPT) API settings — see the env table below for all OPENAI_* options
+OPENAI_API_KEY=sk-...
+OPENAI_BASE_URL=https://api.openai.com/v1
+OPENAI_MODEL=gpt-4o-mini
+OPENAI_TIMEOUT=60
 ```
 
-**Note:** Set `OLLAMA_TEXT_MODEL` to whichever model you pulled (e.g., `resume-expert:latest` or `deepseek-r1:8b`).
+**Note:** For o-series / gpt-5 models set `OPENAI_TEMPERATURE=` (blank) — they only accept the default.
 
 ### 5. Create the database
 
@@ -156,7 +140,7 @@ The app starts on `http://127.0.0.1:5001` in debug mode.
 - **Extract as JSON** — Export all resume data as a JSON file for portability/automation
 
 ### Improved Parsing for 2-Column PDFs
-- Intelligent section separation using Ollama
+- Intelligent section separation using the LLM
 - Removes mixed-in personal information fields
 - Properly extracts education details from complex layouts
 - Cleans up LinkedIn URL fragments

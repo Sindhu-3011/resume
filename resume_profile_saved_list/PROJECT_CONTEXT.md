@@ -1,7 +1,7 @@
 # PROJECT_CONTEXT.md — Resume Profile Pre-Screening App
 
 Read this file for: overall architecture, routes/modules, database schema, workflows, config.
-For resume parsing / matching / Ollama internals, see **AI_PIPELINE.md** instead.
+For resume parsing / matching / LLM internals, see **AI_PIPELINE.md** instead.
 For coding conventions, testing, and "how do I..." tasks, see **DEVELOPER_GUIDE.md** instead.
 
 ## 1. What this app is
@@ -17,12 +17,13 @@ descriptions (JDs), and get an AI-assisted match score between them. Tracks the 
   - `db_conn()` (context manager) opens a **fresh connection per call** — no pooling. Wraps it in
     `_PgConn`, a thin adapter giving `conn.execute(sql, params)` a sqlite3-style API returning a
     `RealDictCursor` (rows behave like dicts).
-- **AI**: local **Ollama** server (`http://127.0.0.1:11434` by default), model configured via
-  `OLLAMA_TEXT_MODEL` (currently `phi4-mini:latest` in `.env`). No external AI API calls — fully
-  local/offline. Every Ollama call goes through the single `_ollama_chat()` helper, always with
-  `temperature: 0` (deterministic decoding).
+- **AI**: the **OpenAI (ChatGPT) API** (`OPENAI_BASE_URL`, default `https://api.openai.com/v1`), model
+  configured via `OPENAI_MODEL` (default `gpt-4o-mini`) with all other knobs in `OPENAI_*` `.env`
+  settings. Every chat call goes through the single `_llm_chat()` helper (→ `_openai_chat()`),
+  `temperature` 0 by default; embeddings use `get_embedding()`. Each request/response is logged to
+  `app.log`. No Ollama / local-model fallback.
 - **Server**: Werkzeug dev server, `threaded=True` (concurrent requests — needed since a real LLM
-  judgment can take 30–90s+ on CPU-only hardware), `use_reloader=False`, port `5001`.
+  judgment can take 10–60s+ per OpenAI call), `use_reloader=False`, port `5001`.
   **`use_reloader=False` means the server does NOT pick up app.py edits automatically — it must be
   manually killed and restarted after every code change.** See DEVELOPER_GUIDE.md.
 - **Frontend**: server-rendered Jinja2 templates + vanilla JS (no build step, no framework). AJAX

@@ -10795,6 +10795,14 @@ def dashboard():
             SELECT start_at, candidate_label, title, recruiter_emails, source
             FROM external_interview_event
             WHERE start_at >= NOW() - INTERVAL '3 months'
+              AND NOT EXISTS (
+                -- Already shown from this app's own schedule (the invite the
+                -- app sent lands in the recruiter's calendar and gets synced
+                -- back as an "external" event) — don't list it twice.
+                SELECT 1 FROM interview_schedule i
+                WHERE i.resume_id = external_interview_event.resume_id
+                  AND i.interview_date = (external_interview_event.start_at AT TIME ZONE 'Asia/Kolkata')::date
+              )
             ORDER BY start_at
             """
         ).fetchall()
@@ -17598,7 +17606,7 @@ def _graph_calendar_list_events(user_object_id, time_min_dt, time_max_dt):
                 "startDateTime": time_min_dt.strftime("%Y-%m-%dT%H:%M:%S"),
                 "endDateTime": time_max_dt.strftime("%Y-%m-%dT%H:%M:%S"),
                 "$top": 250,
-                "$select": "subject,start,end,iCalUId,onlineMeeting,webLink,isCancelled",
+                "$select": "subject,start,end,iCalUId,onlineMeeting,webLink,isCancelled,organizer,attendees",
             },
             timeout=20,
         )
@@ -17636,6 +17644,21 @@ def ensure_external_interview_events_table(conn):
         )
         """
     )
+    # Whether the branded "Interview Scheduled" email has been sent for this
+    # discovered event (see _external_calendar_send_pending_invite_emails).
+    # DEFAULT TRUE so every row that already existed when this column was
+    # added counts as handled — only events discovered afterwards (inserted
+    # with an explicit FALSE) get an email, never a back-fill blast.
+    conn.execute(
+        "ALTER TABLE external_interview_event "
+        "ADD COLUMN IF NOT EXISTS invite_email_sent BOOLEAN NOT NULL DEFAULT TRUE"
+    )
+    # Everyone invited to the calendar event (candidate + interviewers), so
+    # the branded invite reaches all of them, not only people this app knows.
+    conn.execute(
+        "ALTER TABLE external_interview_event "
+        "ADD COLUMN IF NOT EXISTS attendee_emails TEXT DEFAULT ''"
+    )
 
 
 _EXTERNAL_CALENDAR_SYNC_POLL_SECONDS = 900  # 15 min — far less time-critical than the transcript worker's 60s poll
@@ -17644,7 +17667,7 @@ _EXTERNAL_CALENDAR_SYNC_WINDOW = (timedelta(days=7), timedelta(days=45))  # look
 
 def _external_calendar_record_event(
     conn, source, recruiter_identifier, title, start_dt, end_dt, ical_uid, meet_link,
-    candidates, own_schedule_keys,
+    candidates, own_schedule_keys, attendee_emails=(),
 ):
     """Shared by both the Google Calendar and Outlook calendar sync loops in
     _external_calendar_sync_worker_pass — everything past "we have one
@@ -17662,11 +17685,24 @@ def _external_calendar_record_event(
         if c["full_name"].lower() in title.lower():
             resume_id, candidate_label = c["id"], c["full_name"]
             break
+    if resume_id is None and attendee_emails:
+        # The title often doesn't carry the candidate's name (e.g. "PRS
+        # Interview - L1") — fall back to matching an invited attendee's
+        # email against a stored resume's email.
+        _att = {a.strip().lower() for a in attendee_emails if a}
+        for c in candidates:
+            if c["email"] and c["email"].strip().lower() in _att:
+                resume_id, candidate_label = c["id"], c["full_name"]
+                break
 
     interview_date_ist = (start_dt + INTERVIEW_TIME_ZONE_OFFSET).date()
     if resume_id and (resume_id, interview_date_ist) in own_schedule_keys:
         return
 
+    _att_str = ", ".join(dict.fromkeys(
+        a.strip() for a in attendee_emails if a and a.strip()
+        and not _is_app_organizer(a)
+    ))
     existing = conn.execute(
         "SELECT id, recruiter_emails FROM external_interview_event "
         "WHERE source = %s AND ical_uid = %s",
@@ -17684,11 +17720,12 @@ def _external_calendar_record_event(
             """
             UPDATE external_interview_event
             SET recruiter_emails = %s, resume_id = %s, candidate_label = %s,
-                title = %s, start_at = %s, end_at = %s, meet_link = %s
+                title = %s, start_at = %s, end_at = %s, meet_link = %s,
+                attendee_emails = %s
             WHERE id = %s
             """,
             (", ".join(current), resume_id, candidate_label, title,
-             start_dt, end_dt, meet_link, existing["id"]),
+             start_dt, end_dt, meet_link, _att_str, existing["id"]),
         )
         return
 
@@ -17696,11 +17733,11 @@ def _external_calendar_record_event(
         """
         INSERT INTO external_interview_event
             (source, ical_uid, recruiter_emails, resume_id, candidate_label,
-             title, start_at, end_at, meet_link)
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+             title, start_at, end_at, meet_link, attendee_emails, invite_email_sent)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, FALSE)
         """,
         (source, ical_uid, recruiter_identifier, resume_id, candidate_label,
-         title, start_dt, end_dt, meet_link),
+         title, start_dt, end_dt, meet_link, _att_str),
     )
 
 
@@ -17731,6 +17768,97 @@ def _external_calendar_cleanup_stale(conn, source, time_min, time_max, fetched_o
             conn.execute("DELETE FROM external_interview_event WHERE id = %s", (row["id"],))
 
 
+def _is_app_organizer(address):
+    """True when a calendar event was organized by this app's own
+    interviews mailbox (TEAMS_ORGANIZER_UPN) — i.e. an invite the app sent,
+    not an interview a recruiter scheduled themselves."""
+    return bool(address and TEAMS_ORGANIZER_UPN and address.strip().lower() == TEAMS_ORGANIZER_UPN.strip().lower())
+
+
+def _external_calendar_send_pending_invite_emails(conn):
+    """Sends the branded "Interview Scheduled" email (same look as interviews
+    scheduled through this app) for interviews a recruiter scheduled directly
+    in Outlook/Google Calendar, to the candidate (when the title resolved to
+    a stored resume with an email) and to every recruiter whose calendar it
+    appeared in. Each event is emailed once (invite_email_sent) and only if
+    it hasn't started yet. Never raises."""
+    try:
+        rows = conn.execute(
+            """
+            SELECT e.id, e.recruiter_emails, e.attendee_emails, e.title, e.start_at, e.end_at, e.meet_link,
+                   e.candidate_label, r.email AS candidate_email, r.jd_title
+            FROM external_interview_event e
+            LEFT JOIN resume r ON r.id = e.resume_id
+            WHERE e.invite_email_sent = FALSE
+            """
+        ).fetchall()
+    except Exception:
+        logger.exception("_external_calendar_send_pending_invite_emails: query failed")
+        return
+    now_utc = datetime.now(timezone.utc)
+    for row in rows:
+        try:
+            start_at = row["start_at"]
+            if start_at and start_at > now_utc:
+                end_at = row["end_at"] or start_at
+                start_ist = start_at + INTERVIEW_TIME_ZONE_OFFSET
+                minutes = max(int((end_at - start_at).total_seconds() // 60), 0) or 60
+                recruiter_emails = _split_emails(row["recruiter_emails"])
+                names = []
+                for em in recruiter_emails:
+                    u = conn.execute(
+                        "SELECT full_name FROM app_user WHERE LOWER(email) = LOWER(%s) LIMIT 1", (em,)
+                    ).fetchone()
+                    names.append((u["full_name"] if u and u["full_name"] else em))
+                link = row["meet_link"] or ""
+                # Only a real online-meeting link gets the Join button — for
+                # an event without one, the link stored is just the calendar
+                # event's own web page, which isn't a meeting link.
+                join_url = link if any(k in link.lower() for k in ("teams.microsoft.com", "teams.live.com", "meet.google.com")) else ""
+                subject = row["title"] or f"Interview: {row['candidate_label']}"
+                body = _interview_scheduled_email_html(
+                    row["candidate_label"] or row["title"],
+                    row["jd_title"] or "—",
+                    ", ".join(names),
+                    start_ist.strftime("%A, %d %B %Y"),
+                    start_ist.strftime("%I:%M %p").lstrip("0") + " IST",
+                    _format_interview_duration(minutes),
+                    join_url,
+                )
+                recipients = list(dict.fromkeys(
+                    e for e in ([row["candidate_email"]] + recruiter_emails + _split_emails(row["attendee_emails"])) if e
+                ))
+                # Sent as an Outlook calendar invite from the interviews
+                # mailbox (the same Graph path interviews scheduled in this
+                # app use), because this tenant's app registration has no
+                # Mail.Send permission and SMTP is blocked on the network.
+                # The invite's body is the branded "Interview Scheduled"
+                # message. These invites are recognised and skipped by the
+                # calendar sync (organizer == TEAMS_ORGANIZER_UPN) so they
+                # never get re-discovered as new external interviews.
+                invite_ok, invite_err = (False, "no recipients") if not recipients else _send_interview_calendar_invite(
+                    subject,
+                    (start_ist).replace(tzinfo=None),
+                    (end_at + INTERVIEW_TIME_ZONE_OFFSET).replace(tzinfo=None) if end_at > start_at
+                    else (start_ist + timedelta(minutes=minutes)).replace(tzinfo=None),
+                    recipients, body, time_zone="India Standard Time",
+                )
+                delivered = recipients if invite_ok else []
+                if recipients and not delivered:
+                    # Nothing got out — leave the flag unset so the next sync
+                    # pass retries instead of silently losing the email.
+                    logger.warning(
+                        f"external interview invite NOT delivered for event {row['id']} ({invite_err}); will retry"
+                    )
+                    continue
+                logger.info(f"external interview invite email sent for event {row['id']} to {delivered}")
+            conn.execute(
+                "UPDATE external_interview_event SET invite_email_sent = TRUE WHERE id = %s", (row["id"],)
+            )
+        except Exception:
+            logger.exception(f"_external_calendar_send_pending_invite_emails: event {row['id']} failed")
+
+
 def _external_calendar_sync_worker_pass():
     """One pass of discovering interviews recruiters scheduled directly in
     their own Outlook or Google Calendar instead of through this app's
@@ -17757,7 +17885,7 @@ def _external_calendar_sync_worker_pass():
     with db_conn() as conn:
         ensure_external_interview_events_table(conn)
         candidates = conn.execute(
-            "SELECT id, full_name FROM resume WHERE full_name <> ''"
+            "SELECT id, full_name, email FROM resume WHERE full_name <> ''"
         ).fetchall()
         own_schedule_keys = {
             (row["resume_id"], row["interview_date"])
@@ -17791,6 +17919,8 @@ def _external_calendar_sync_worker_pass():
                     # it as gone rather than "seen" so the stale-cleanup
                     # pass below removes any row already synced for it.
                     continue
+                if _is_app_organizer(((ev.get("organizer") or {}).get("emailAddress") or {}).get("address")):
+                    continue  # invite this app itself sent (see _external_calendar_send_pending_invite_emails)
                 title = ev.get("subject") or ""
                 start_raw = (ev.get("start") or {}).get("dateTime")
                 end_raw = (ev.get("end") or {}).get("dateTime")
@@ -17810,6 +17940,9 @@ def _external_calendar_sync_worker_pass():
                 _external_calendar_record_event(
                     conn, "outlook_calendar", identifier, title,
                     start_dt, end_dt, ical_uid, meet_link, candidates, own_schedule_keys,
+                    attendee_emails=[
+                        (a.get("emailAddress") or {}).get("address") for a in ev.get("attendees") or []
+                    ],
                 )
         _external_calendar_cleanup_stale(
             conn, "outlook_calendar", time_min, time_max, outlook_fetched_ok, outlook_seen_uids
@@ -17833,6 +17966,8 @@ def _external_calendar_sync_worker_pass():
                         # stale-cleanup pass below removes any row already
                         # synced for it (same as Outlook's isCancelled).
                         continue
+                    if _is_app_organizer((ev.get("organizer") or {}).get("email")):
+                        continue  # invite this app itself sent
                     title = ev.get("summary") or ""
                     start_raw = (ev.get("start") or {}).get("dateTime")
                     end_raw = (ev.get("end") or {}).get("dateTime")
@@ -17850,10 +17985,26 @@ def _external_calendar_sync_worker_pass():
                         conn, "google_calendar", rec["email"], title,
                         start_dt, end_dt, ical_uid, ev.get("hangoutLink") or "",
                         candidates, own_schedule_keys,
+                        attendee_emails=[a.get("email") for a in ev.get("attendees") or []],
                     )
             _external_calendar_cleanup_stale(
                 conn, "google_calendar", time_min, time_max, google_fetched_ok, google_seen_uids
             )
+
+        # Drop synced rows that duplicate an interview scheduled through this
+        # app (same candidate, same IST date) — see the dashboard() query.
+        conn.execute(
+            """
+            DELETE FROM external_interview_event e
+            WHERE e.resume_id IS NOT NULL AND EXISTS (
+                SELECT 1 FROM interview_schedule i
+                WHERE i.resume_id = e.resume_id
+                  AND i.interview_date = (e.start_at AT TIME ZONE 'Asia/Kolkata')::date
+            )
+            """
+        )
+
+        _external_calendar_send_pending_invite_emails(conn)
 
         # Housekeeping: drop synced events that have aged out of the
         # dashboard's own 3-month lookback window so this table doesn't grow
@@ -18134,6 +18285,47 @@ def _update_invite_status(interview_id, status, meeting_id, join_url):
         )
 
 
+def _interview_scheduled_email_html(candidate, position, interviewers, date_str, time_str,
+                                    duration_str, join_url, jd_part="", req_part=""):
+    """The branded "Interview Scheduled" email body. Shared by interviews
+    scheduled through this app (_send_teams_interview_invite) and interviews
+    a recruiter scheduled directly in Outlook/Google Calendar
+    (_external_calendar_send_pending_invite_emails), so every interview
+    looks identical to the candidate and interviewers regardless of where
+    it was scheduled. `join_url` may be empty — the join button is then
+    omitted."""
+    join_button = (
+        f"""<div style="margin-top:22px;">
+      <a href="{join_url}" style="background:#1e3a8a;color:#ffffff;text-decoration:none;padding:12px 22px;border-radius:6px;font-weight:600;font-size:14px;display:inline-block;">Join Microsoft Teams Meeting</a>
+    </div>"""
+        if join_url else ""
+    )
+    return f"""
+<div style="font-family:'Segoe UI',Arial,sans-serif;max-width:560px;">
+  <div style="background:#1e3a8a;padding:16px 24px;border-radius:8px 8px 0 0;">
+    <span style="color:#ffffff;font-size:18px;font-weight:600;">Interview Scheduled</span>
+  </div>
+  <div style="border:1px solid #e2e8f0;border-top:none;border-radius:0 0 8px 8px;padding:24px;">
+    <p style="font-size:15px;color:#1f2937;margin:0 0 16px;">
+      An interview has been scheduled{jd_part}{req_part}. Details below.
+    </p>
+    <table style="width:100%;border-collapse:collapse;font-size:14px;color:#1f2937;">
+      <tr><td style="padding:6px 0;width:130px;color:#6b7280;font-weight:600;">Candidate</td><td style="padding:6px 0;">{candidate}</td></tr>
+      <tr><td style="padding:6px 0;color:#6b7280;font-weight:600;">Position</td><td style="padding:6px 0;">{position}</td></tr>
+      <tr><td style="padding:6px 0;color:#6b7280;font-weight:600;">Interviewer(s)</td><td style="padding:6px 0;">{interviewers or '—'}</td></tr>
+      <tr><td style="padding:6px 0;color:#6b7280;font-weight:600;">Date</td><td style="padding:6px 0;">{date_str}</td></tr>
+      <tr><td style="padding:6px 0;color:#6b7280;font-weight:600;">Time</td><td style="padding:6px 0;">{time_str}</td></tr>
+      <tr><td style="padding:6px 0;color:#6b7280;font-weight:600;">Duration</td><td style="padding:6px 0;">{duration_str}</td></tr>
+    </table>
+    {join_button}
+    <p style="font-size:12.5px;color:#9ca3af;margin:20px 0 0;">
+      This invite was sent automatically by TalentEdge AI. Please contact your recruiter if you need to reschedule.
+    </p>
+  </div>
+</div>
+"""
+
+
 def _send_teams_interview_invite(interview_id):
     """Creates a Teams meeting + sends the Outlook calendar invite for an
     already-saved interview_schedule row, then updates that row's invite
@@ -18184,32 +18376,10 @@ def _send_teams_interview_invite(interview_id):
         time_str = start_dt_ist.strftime("%I:%M %p").lstrip("0") + " IST"
         duration_str = _format_interview_duration(duration_minutes)
         position_display = row["position"] or row["jd_title"] or "—"
-        body_html = f"""
-<div style="font-family:'Segoe UI',Arial,sans-serif;max-width:560px;">
-  <div style="background:#1e3a8a;padding:16px 24px;border-radius:8px 8px 0 0;">
-    <span style="color:#ffffff;font-size:18px;font-weight:600;">Interview Scheduled</span>
-  </div>
-  <div style="border:1px solid #e2e8f0;border-top:none;border-radius:0 0 8px 8px;padding:24px;">
-    <p style="font-size:15px;color:#1f2937;margin:0 0 16px;">
-      An interview has been scheduled{jd_part}{req_part}. Details below.
-    </p>
-    <table style="width:100%;border-collapse:collapse;font-size:14px;color:#1f2937;">
-      <tr><td style="padding:6px 0;width:130px;color:#6b7280;font-weight:600;">Candidate</td><td style="padding:6px 0;">{row['full_name']}</td></tr>
-      <tr><td style="padding:6px 0;color:#6b7280;font-weight:600;">Position</td><td style="padding:6px 0;">{position_display}</td></tr>
-      <tr><td style="padding:6px 0;color:#6b7280;font-weight:600;">Interviewer(s)</td><td style="padding:6px 0;">{row['interviewer'] or '—'}</td></tr>
-      <tr><td style="padding:6px 0;color:#6b7280;font-weight:600;">Date</td><td style="padding:6px 0;">{date_str}</td></tr>
-      <tr><td style="padding:6px 0;color:#6b7280;font-weight:600;">Time</td><td style="padding:6px 0;">{time_str}</td></tr>
-      <tr><td style="padding:6px 0;color:#6b7280;font-weight:600;">Duration</td><td style="padding:6px 0;">{duration_str}</td></tr>
-    </table>
-    <div style="margin-top:22px;">
-      <a href="{join_url}" style="background:#1e3a8a;color:#ffffff;text-decoration:none;padding:12px 22px;border-radius:6px;font-weight:600;font-size:14px;display:inline-block;">Join Microsoft Teams Meeting</a>
-    </div>
-    <p style="font-size:12.5px;color:#9ca3af;margin:20px 0 0;">
-      This invite was sent automatically by TalentEdge AI. Please contact your recruiter if you need to reschedule.
-    </p>
-  </div>
-</div>
-"""
+        body_html = _interview_scheduled_email_html(
+            row["full_name"], position_display, row["interviewer"], date_str, time_str,
+            duration_str, join_url, jd_part=jd_part, req_part=req_part,
+        )
         attendee_emails = [row["candidate_email"]] + _split_emails(row["interviewer_email"])
         invite_ok, invite_err = _send_interview_calendar_invite(
             subject, start_dt_ist, end_dt_ist, attendee_emails, body_html,
@@ -18259,10 +18429,10 @@ def _send_email(to_addr, subject, body, reply_to=None, html=False):
     """
     if not to_addr:
         logger.warning(f"_send_email: no recipient address, skipping. subject={subject!r}")
-        return
+        return False
     if not SMTP_HOST:
         logger.info(f"[DEV MODE — no SMTP_HOST configured] Email to {to_addr}: {subject}\n{body}")
-        return
+        return True
     try:
         msg = MIMEText(body, "html" if html else "plain")
         msg["Subject"] = subject
@@ -18277,29 +18447,19 @@ def _send_email(to_addr, subject, body, reply_to=None, html=False):
                 server.login(SMTP_USERNAME, SMTP_PASSWORD)
             server.sendmail(SMTP_FROM_EMAIL, [to_addr], msg.as_string())
         logger.info(f"Email sent via {SMTP_HOST} to {to_addr}: {subject!r}")
+        return True
     except Exception as e:
         logger.warning(f"_send_email failed to {to_addr}: {e}", exc_info=True)
+        return False
 
 
-INTERVIEW_REMINDER_LEAD_MINUTES = 15
 _INTERVIEW_WORKER_POLL_SECONDS = 60
 
 
 def _interview_background_worker_pass():
     """One pass of the background interview worker (see
     _interview_background_worker): for every still-"Scheduled" interview,
-    (1) sends a one-time reminder email, INTERVIEW_REMINDER_LEAD_MINUTES
-    before it starts, to the candidate, whoever scheduled it, and every
-    interviewer on the panel. The candidate and interviewer(s) also get
-    Outlook's own built-in calendar reminder as attendees (see
-    _send_teams_interview_invite), but that one only fires if they actually
-    added the invite to a calendar app rather than just reading the email —
-    unreliable for an external candidate with no reason to do that, which is
-    why this reminder is sent directly and includes the join link itself
-    rather than pointing at the dashboard (the candidate has no login to
-    it). The recruiter who scheduled it is never a calendar attendee at
-    all, so without this they'd get no reminder whatsoever — and (2) auto-marks it
-    "Completed" once its scheduled end time has passed AND an interview
+    auto-marks it "Completed" once its scheduled end time has passed AND an interview
     transcript exists for that candidate — checking first for a manually
     uploaded one, then (see _try_auto_fetch_teams_transcript) attempting to
     pull one automatically from the Teams meeting's own recording/
@@ -18337,67 +18497,6 @@ def _interview_background_worker_pass():
             start_ist, end_ist, _, _ = _compute_interview_window(
                 row["interview_date"], row["interview_time"], row["duration_minutes"]
             )
-            minutes_until_start = (start_ist - now_ist).total_seconds() / 60
-
-            if not row["reminder_sent"] and 0 <= minutes_until_start <= INTERVIEW_REMINDER_LEAD_MINUTES:
-                recipients = []
-                if row["candidate_email"]:
-                    recipients.append(row["candidate_email"])
-                if row["scheduler_email"]:
-                    recipients.append(row["scheduler_email"])
-                recipients.extend(_split_emails(row["interviewer_email"]))
-                recipients = list(dict.fromkeys(e for e in recipients if e))
-                if recipients:
-                    time_str = start_ist.strftime("%I:%M %p").lstrip("0") + " IST"
-                    subject = f"Reminder: Interview with {row['full_name']} starts soon"
-                    join_button = (
-                        f"""<div style="margin-top:22px;">
-      <a href="{row['teams_join_url']}" style="background:#1e3a8a;color:#ffffff;text-decoration:none;padding:12px 22px;border-radius:6px;font-weight:600;font-size:14px;display:inline-block;">Join Microsoft Teams Meeting</a>
-    </div>"""
-                        if row["teams_join_url"]
-                        else '<p style="font-size:14px;color:#1f2937;margin:16px 0 0;">Check the Hiring Dashboard for the Microsoft Teams join link.</p>'
-                    )
-                    scheduled_by_row = (
-                        f"""<tr><td style="padding:6px 0;width:130px;color:#6b7280;font-weight:600;">Scheduled by</td>"""
-                        f"""<td style="padding:6px 0;">{row['scheduler_name'] or row['scheduler_email']} ({row['scheduler_email']})</td></tr>"""
-                        if row["scheduler_email"]
-                        else ""
-                    )
-                    # Same branded look as the interview-scheduled invite email
-                    # (_send_teams_interview_invite) — kept visually consistent
-                    # rather than this reminder looking like a different,
-                    # less-trustworthy automated message.
-                    body = f"""
-<div style="font-family:'Segoe UI',Arial,sans-serif;max-width:560px;">
-  <div style="background:#1e3a8a;padding:16px 24px;border-radius:8px 8px 0 0;">
-    <span style="color:#ffffff;font-size:18px;font-weight:600;">Interview Starting Soon</span>
-  </div>
-  <div style="border:1px solid #e2e8f0;border-top:none;border-radius:0 0 8px 8px;padding:24px;">
-    <p style="font-size:15px;color:#1f2937;margin:0 0 16px;">
-      This is a reminder that your interview is scheduled to start in about {INTERVIEW_REMINDER_LEAD_MINUTES} minutes.
-    </p>
-    <table style="width:100%;border-collapse:collapse;font-size:14px;color:#1f2937;">
-      <tr><td style="padding:6px 0;width:130px;color:#6b7280;font-weight:600;">Candidate</td><td style="padding:6px 0;">{row['full_name']}</td></tr>
-      <tr><td style="padding:6px 0;color:#6b7280;font-weight:600;">Time</td><td style="padding:6px 0;">{time_str}</td></tr>
-      {scheduled_by_row}
-    </table>
-    {join_button}
-    <p style="font-size:12.5px;color:#9ca3af;margin:20px 0 0;">
-      This is an automated reminder from TalentEdge AI. Please contact your recruiter if you need to reschedule.
-    </p>
-  </div>
-</div>
-"""
-                    # Still physically sent from the one shared SMTP_FROM_EMAIL
-                    # mailbox (see _send_email), but Reply-To routes any reply
-                    # straight to whoever actually scheduled this interview,
-                    # not to that shared mailbox.
-                    for addr in recipients:
-                        _send_email(addr, subject, body, reply_to=row["scheduler_email"], html=True)
-                conn.execute(
-                    "UPDATE interview_schedule SET reminder_sent = TRUE WHERE id = %s", (row["id"],)
-                )
-
             if end_ist <= now_ist:
                 transcript = conn.execute(
                     """

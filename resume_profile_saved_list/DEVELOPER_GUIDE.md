@@ -13,7 +13,7 @@ create_tables.sql       Base schema (resume, resume_skill) — run manually, not
 populate.sql            Seed data
 create_db.py            One-off DB bootstrap helper
 requirements.txt        Python deps
-.env                    Config (DATABASE_URL, SECRET_KEY, OLLAMA_*, SESSION_TIMEOUT_MINUTES)
+.env                    Config (DATABASE_URL, SECRET_KEY, OPENAI_*, SESSION_TIMEOUT_MINUTES)
 templates/              Jinja2 templates (one per page — see PROJECT_CONTEXT.md §6)
 static/                 styles.css, session-timeout.js, verdict.js — no build step
 tests/                  5 plain-Python test files (see §4)
@@ -56,7 +56,7 @@ the single-file layout.
   shouldn't block a request; if more than one server process could plausibly run at once, add a
   Postgres advisory lock too (see AI_PIPELINE.md §6) — an in-process lock alone doesn't protect
   against two OS processes racing.
-- **Never trust a single Ollama response shape blindly** — this model (a small local LLM) has a
+- **Never trust a single LLM response shape blindly** — even a hosted model has a
   demonstrated history of parroting prompt examples, nesting values unexpectedly, and omitting
   fields. Always validate defensively (see `_unwrap_category_score`, `_clamp_pct`,
   `_coerce_str_list`, `_KNOWN_POISONED_EXAMPLE_SCORES`) and have a safe fallback path.
@@ -89,7 +89,7 @@ Checklist, in order:
 1. **Decide: LLM-derived or pure computation?** If pure computation (regex/string comparison), it
    can be computed fresh on every read and doesn't need `ai_match_cache` storage at all (see
    JD-Mirroring Risk). If LLM-derived, it rides on the *existing* `_llm_judge_match` call — don't
-   add a second Ollama call per pair, extend the one prompt instead.
+   add a second LLM call per pair, extend the one prompt instead.
 2. If LLM-derived: is it **required** (like the 9 category scores — omission invalidates the whole
    judgment) or **optional** (like each `consistency_checks` key — omission just means "not
    assessed")? Get this right; making an optional field required makes the whole feature far more
@@ -103,8 +103,8 @@ Checklist, in order:
 3. If it changes what gets cached in `extra` (JSONB): **bump `_HYBRID_ALGO_VERSION`** so every
    existing row self-heals. Skip this only if the field is computed fresh on every read (not
    persisted at all).
-4. **Validate the prompt change directly against Ollama before wiring it into app.py** — write a
-   standalone script calling `_ollama_chat`-equivalent logic with a few realistic (genuine vs.
+4. **Validate the prompt change directly against the OpenAI API before wiring it into app.py** — write a
+   standalone script calling `_llm_chat`-equivalent logic with a few realistic (genuine vs.
    fabricated/shallow) test cases and eyeball the actual output. This model has broken prompt
    changes in non-obvious ways multiple times; catching it before it's live in the app is much
    cheaper than debugging it after.
@@ -117,7 +117,7 @@ Checklist, in order:
    the JS `applyResult`/`render()` polling-update function too, not just the initial Jinja render.
 7. Write regression tests (see §4) *before* considering it done: label-bucketing thresholds,
    missing-optional-field graceful degradation, cache round-trip, and (if LLM-derived) a mocked
-   `_ollama_chat` test proving the feature flows through both the fallback and success paths of
+   `_llm_chat` test proving the feature flows through both the fallback and success paths of
    `_hybrid_match`.
 8. Double-check every caller that reads `resume`/`job_description` rows for this feature fetches
    **full rows**, not a narrow `id, updated_at`-only SELECT — a partial row silently breaks any
@@ -150,8 +150,8 @@ Conventions to follow when adding a test:
   a **disposable** resume via the actual `/edit` POST route (capture the new id from the redirect
   `Location` header), and delete it — and any `ai_match_cache`/uploaded-file rows it created — in
   `finally`. Never reuse or mutate an existing real resume for a test.
-- Mock `appmod._ollama_chat` (or `_llm_judge_match`/`parse_resume_with_llm_text` for
-  higher-level tests) to keep tests fast and deterministic — don't make real Ollama calls in a test
+- Mock `appmod._llm_chat` (or `_llm_judge_match`/`parse_resume_with_llm_text` for
+  higher-level tests) to keep tests fast and deterministic — don't make real OpenAI calls in a test (they cost money)
   unless the test is specifically validating a real-model prompt behavior (and even then, prefer a
   one-off manual script over baking a slow live-model call into the automated suite).
 - **Don't rely on `test_client()` + Python `threading` to prove real HTTP concurrency behavior** —
@@ -174,11 +174,10 @@ Conventions to follow when adding a test:
   been the cause of "my fix isn't working" confusion multiple times — always verify the *running*
   process's start time is after your latest edit before concluding a fix doesn't work.
 - Server stdout/stderr goes to `flask_out.log` in the project root — `tail` it after any action to
-  see what actually happened (Ollama calls, cache hits/misses, background-trigger logging, etc.).
-- **Ollama is CPU-only in this environment** — a real LLM inference call saturates the machine's
-  CPU and can make *unrelated* lightweight requests feel slow system-wide while it runs. This is a
-  hardware/resource constraint, not an application bug; don't chase phantom performance issues that
-  are just CPU contention from a concurrent background AI job.
+  see what actually happened (OpenAI request/response lines, cache hits/misses, background-trigger logging, etc.).
+- **LLM calls are billed and rate-limited** — every `_llm_chat` call hits the OpenAI API (see the
+  `OpenAI request`/`response` lines in `app.log` for token usage). Mock `_llm_chat` in tests and avoid
+  tight loops that re-judge many resume/JD pairs.
 - Quick `ai_match_cache` inspection (useful for verifying scoring/caching behavior without going
   through the UI):
   ```python
@@ -193,7 +192,7 @@ Conventions to follow when adding a test:
   live-debugging session (e.g. figuring out that a JD was edited between two test resumes being
   created, which fully explained an apparent "matching is inconsistent" report that turned out to
   be correct behavior against genuinely different JD data).
-- When a live-model prompt change is suspected of misbehaving, test it directly against Ollama in a
+- When a live-model prompt change is suspected of misbehaving, test it directly against the OpenAI API in a
   standalone script first (bypass the whole app) — much faster to iterate on prompt wording this
   way than restarting the Flask server on every attempt.
 

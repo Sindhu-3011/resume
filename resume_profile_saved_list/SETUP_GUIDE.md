@@ -17,7 +17,7 @@ Before you start, make sure you have:
 ### Required Software
 - **Python 3.10+** — Download from [python.org](https://www.python.org/)
 - **PostgreSQL 13+** — Download from [postgresql.org](https://www.postgresql.org/)
-- **Ollama** (for AI resume parsing) — Download from [ollama.com](https://ollama.com/)
+- **OpenAI API key** (for AI resume parsing & matching) — create one at [platform.openai.com](https://platform.openai.com/api-keys)
 - **Git** — For cloning the repository
 
 ---
@@ -129,83 +129,16 @@ EOF
 
 ---
 
-## Step 5: Set Up Ollama (for AI Resume Parsing)
+## Step 5: Set Up the OpenAI API (for AI Features)
 
-### 5a. Install Ollama
-
-Download and install from [ollama.com](https://ollama.com/)
-
-### 5b. Start Ollama Server
-
-```bash
-ollama serve
-```
-
-This will run Ollama on `http://localhost:11434`
-
-### 5c. Load the Resume-Expert Model
-
-**If you have the `resume-expert-model.tar.gz` file:**
-
-```bash
-<<<<<<< Updated upstream
-# Extract the model to your Ollama models directory
-cd ~/.ollama/models
-tar -xzf /path/to/resume-expert-model.tar.gz
-
-# Verify it's loaded
-ollama list
-# You should see: resume-expert:latest in the list
-```
-
-**If you don't have the model file, download one:**
-
-In a **new terminal**, pull one of these open-source models:
-
-```bash
-# RECOMMENDED — Best balance of accuracy and speed for resume parsing:
-ollama pull llama2:13b
-
-# ALTERNATIVE — Faster, good for quick parsing (less VRAM):
-ollama pull mistral
-
-# PREMIUM — Better accuracy if you have 16GB+ VRAM available:
-ollama pull llama3.2:latest
-```
-
-**Choose based on your system:**
-- **4-8GB RAM** → use `mistral` (fastest)
-- **8-16GB RAM** → use `llama2:13b` (recommended default)
-- **16GB+ RAM** → use `llama3.2:latest` (best accuracy)
-
-The first pull takes 5–10 minutes depending on your internet speed and model size.
-=======
-# Recommended default — fast and accurate:
-ollama pull llama3.2:latest
-
-# Fine-tuned for resume parsing (best accuracy):
-ollama pull resume-expert
-
-# Larger & more accurate (needs more VRAM/disk):
-ollama pull deepseek-r1:8b
-```
-
-**Note:** `llama3.2:latest` is the recommended default. Use `resume-expert` if you want resume-specific fine-tuning, or `deepseek-r1:8b` for higher reasoning accuracy.
->>>>>>> Stashed changes
-
-### 5d. Verify Models Are Ready
-
-```bash
-curl http://localhost:11434/api/tags
-```
-
-You should see JSON listing all installed models.
+1. Create an API key at <https://platform.openai.com/api-keys>.
+2. Put it in `.env` as `OPENAI_API_KEY` (Step 6). `.env` is gitignored — never commit it.
 
 ---
 
-## Step 6: (Optional) Create Environment Configuration
+## Step 6: Configure `.env`
 
-A `.env` file is already provided with defaults. It's configured for the `resume-expert` model:
+A `.env` file is provided with defaults:
 
 ```env
 # Database connection (use these defaults if you followed step 4)
@@ -214,26 +147,15 @@ DATABASE_URL=postgresql://postgres:postgres@localhost:5432/resume_profiles
 # Flask secret key (for sessions) - change this to a random string
 SECRET_KEY=your-secret-key-here
 
-# Ollama configuration
-OLLAMA_BASE_URL=http://localhost:11434
-<<<<<<< Updated upstream
-# This is pre-configured for resume-expert:latest
-OLLAMA_TEXT_MODEL=resume-expert:latest
-OLLAMA_TEXT_TIMEOUT=60
+# OpenAI (ChatGPT) API
+OPENAI_API_KEY=sk-...
+OPENAI_BASE_URL=https://api.openai.com/v1
+OPENAI_MODEL=gpt-4o-mini
+OPENAI_TIMEOUT=60
 ```
 
-**If you used a different model from Step 5c, update `OLLAMA_TEXT_MODEL`:**
-- If you extracted `resume-expert-model.tar.gz` → use `resume-expert:latest` (default - recommended)
-- If you pulled `llama2:13b` → use `llama2:13b`
-- If you pulled `mistral` → use `mistral`
-- If you pulled `llama3.2:latest` → use `llama3.2:latest`
-=======
-OLLAMA_TEXT_MODEL=llama3.2:latest       # Change to whichever model you pulled
-OLLAMA_TEXT_TIMEOUT=60
-```
-
-**Model options:** `llama3.2:latest` (default), `resume-expert:latest`, `deepseek-r1:8b`. Set `OLLAMA_TEXT_MODEL` to whichever you pulled in Step 5c.
->>>>>>> Stashed changes
+**Model options:** `gpt-4o-mini` (default), `gpt-4o`, or any chat model your key can use. For
+o-series / gpt-5 models set `OPENAI_TEMPERATURE=` (blank). See the README for every `OPENAI_*` option.
 
 ---
 
@@ -272,26 +194,14 @@ You should see the "Add Profile" page with a file upload form.
 - Check that PostgreSQL is running: `pg_isready -h localhost -p 5432`
 - Start PostgreSQL if it's not running
 
-### "Ollama connection refused"
-- Make sure Ollama is running: `ollama serve` in another terminal
-- Check that Ollama is at `http://localhost:11434`
+### "OpenAI API HTTP 401" / "OPENAI_API_KEY is not set"
+- Set a valid `OPENAI_API_KEY` in `.env` and restart the app
+- Check `app.log` for `OpenAI request` / `OpenAI response` / `OpenAI request FAILED` lines
 
 ### "Resume Intelligence option not available"
-- Make sure Ollama is running: `ollama serve` in another terminal
-- Check that the model from Step 5c downloaded successfully: `curl http://localhost:11434/api/tags`
-- Verify the `OLLAMA_TEXT_MODEL` in `.env` matches your downloaded model
-- Check the browser console for errors
+- Verify `OPENAI_API_KEY` and `OPENAI_MODEL` in `.env`, then restart the app
+- Check the browser console and `app.log` for errors
 - Try refreshing the page
-
-### "Model download failed" or "Model not found"
-- Check your internet connection — model files are large (5–15GB)
-- If the download was interrupted, delete and retry:
-  ```bash
-  ollama rm llama2:13b
-  ollama pull llama2:13b
-  ```
-- Try a smaller model if you're low on disk space: `ollama pull mistral`
-- Check available disk space: `df -h` (need at least 20GB free)
 
 ### Port 5001 already in use
 - Find what's using it: `lsof -i :5001`
@@ -304,7 +214,7 @@ You should see the "Add Profile" page with a file upload form.
 1. **Upload a Resume**
    - Go to "Upload Files" or "Add Profile"
    - Select a PDF or DOCX file
-   - Choose **"Resume Intelligence"** for AI parsing (requires Ollama)
+   - Choose **"Resume Intelligence"** for AI parsing (requires an OpenAI API key)
    - Fields populate automatically
    - Click "Save Profile"
 
@@ -345,7 +255,7 @@ resume_profile_saved_list/
 
 - Check the original `README.md` for more details
 - Verify PostgreSQL is running
-- Verify Ollama is running (for AI features)
+- Verify `OPENAI_API_KEY` is set (for AI features)
 - Check browser console for JavaScript errors
 - Check terminal output for Python errors
 

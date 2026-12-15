@@ -9,8 +9,7 @@ Before starting, make sure you have these installed:
 - [ ] Python 3.10+ — https://python.org
 - [ ] PostgreSQL 13+ — https://postgresql.org  
 - [ ] Git — https://git-scm.com
-- [ ] Ollama (for AI resume parsing) — https://ollama.com
-- [ ] 2-4 GB disk space for Ollama models
+- [ ] OpenAI API key (for AI resume parsing & matching) — https://platform.openai.com/api-keys
 - [ ] ~15 minutes of setup time
 
 ## Step-by-Step Setup (5 minutes)
@@ -39,20 +38,12 @@ python create_db.py
 psql -U postgres -d resume_profiles -f create_tables.sql
 ```
 
-### 4. Start Ollama (in a separate terminal)
+### 4. Add your OpenAI API key
 
-```bash
-ollama serve
-```
+Open `.env` and set:
 
-Then in another terminal:
-
-```bash
-ollama pull llama3.2:latest  # Recommended default; ~2GB
-# OR
-ollama pull resume-expert    # Best for resume parsing; ~4GB
-# OR
-ollama pull deepseek-r1:8b   # Higher accuracy; ~5GB
+```env
+OPENAI_API_KEY=sk-...
 ```
 
 ### 5. Run the App
@@ -80,16 +71,13 @@ Visit **http://localhost:5001** in your browser.
 
 ### Model Choice
 
-The app works with multiple Ollama models:
+The model is set by `OPENAI_MODEL` in `.env`:
 
-| Model | Size | Speed | Best For |
-|-------|------|-------|----------|
-| `llama3.2:latest` | 2 GB | Fast | **Recommended default** — good balance |
-| `resume-expert` | 4 GB | Medium | Best accuracy for resume parsing |
-| `deepseek-r1:8b` | 5 GB | Medium | Higher reasoning accuracy |
-| `llama2:13b` | 7 GB | Slow | Maximum accuracy (if VRAM allows) |
-
-**Recommendation:** Start with `llama3.2:latest` — it's the fastest and gives great results for most resumes.
+| Model | Speed | Best For |
+|-------|-------|----------|
+| `gpt-4o-mini` | Fast, cheap | **Default** — good balance |
+| `gpt-4o` | Medium | Higher accuracy |
+| `gpt-5` / o-series | Slower | Maximum reasoning (set `OPENAI_TEMPERATURE=` blank) |
 
 ### Database
 
@@ -107,9 +95,9 @@ app.run(debug=True, use_reloader=False, port=5002)  # Change to different port
 
 ### Common Issues
 
-**"Ollama connection refused"**
-- Make sure Ollama is running: `ollama serve`
-- Check it's accessible: `curl http://localhost:11434/api/tags`
+**"OpenAI API HTTP 401" / "OPENAI_API_KEY is not set"**
+- Set a valid `OPENAI_API_KEY` in `.env` and restart the app
+- Look for `OpenAI request` / `OpenAI response` lines in `app.log`
 
 **"Database does not exist"**
 - Run `python create_db.py` first
@@ -126,7 +114,7 @@ app.run(debug=True, use_reloader=False, port=5002)  # Change to different port
 ```
 resume_profile_saved_list/
 ├── requirements.txt         ← Install dependencies from this
-├── .env                     ← Database & Ollama config (pre-configured)
+├── .env                     ← Database & OpenAI config (pre-configured)
 ├── SETUP_GUIDE.md          ← Detailed setup instructions
 ├── app.py                  ← Main Flask application
 ├── create_db.py            ← Database creation script
@@ -139,7 +127,7 @@ resume_profile_saved_list/
 ## Next Steps After Setup
 
 1. **Upload a Resume** → Go to /upload-files
-2. **Choose "Resume Intelligence"** → Uses AI parsing (Ollama)
+2. **Choose "Resume Intelligence"** → Uses AI parsing (OpenAI)
 3. **View the Profile** → See extracted data
 4. **Export** → Download as PDF or JSON
 
@@ -160,16 +148,13 @@ resume_profile_saved_list/
 
 ```env
 DATABASE_URL=postgresql://postgres:postgres@localhost:5432/resume_profiles
-OLLAMA_BASE_URL=http://localhost:11434
-OLLAMA_TEXT_MODEL=llama3.2:latest      # Change to whichever model you pulled
-OLLAMA_TEXT_TIMEOUT=60
+OPENAI_API_KEY=sk-...
+OPENAI_BASE_URL=https://api.openai.com/v1
+OPENAI_MODEL=gpt-4o-mini               # Change to any chat model your key can use
+OPENAI_TIMEOUT=60
 ```
 
-Change `OLLAMA_TEXT_MODEL` to whichever model you pulled:
-- `llama3.2:latest` (default, recommended)
-- `resume-expert:latest`
-- `deepseek-r1:8b`
-- `llama2:13b`
+See the README for the full list of `OPENAI_*` options.
 
 ---
 
@@ -184,11 +169,7 @@ pip install -r requirements.txt
 python create_db.py
 psql -U postgres -d resume_profiles -f create_tables.sql
 
-# In another terminal:
-ollama serve
-
-# In a third terminal (pull your chosen model):
-ollama pull llama3.2:latest
+# Put your OPENAI_API_KEY in .env, then:
 cd resume_profile_saved_list
 source venv/bin/activate
 python app.py

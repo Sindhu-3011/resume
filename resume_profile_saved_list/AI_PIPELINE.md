@@ -1,13 +1,16 @@
-# AI_PIPELINE.md — Resume Parsing, Matching & Ollama Internals
+# AI_PIPELINE.md — Resume Parsing, Matching & LLM (OpenAI) Internals
 
 Read this file for: resume parser internals, LLM prompt design, JD matching/scoring logic,
 caching/determinism, background job architecture. For routes/DB/general architecture, see
 **PROJECT_CONTEXT.md**. For coding conventions/testing, see **DEVELOPER_GUIDE.md**.
 
-All Ollama calls go through one function: `_ollama_chat(prompt, *, as_json, num_predict, num_ctx,
-timeout)` (app.py ~3823) — always `temperature: 0`. Model: `OLLAMA_TEXT_MODEL` (`.env`, currently
-`phi4-mini:latest`, a **small** model — several of the fixes below exist specifically because
-small models don't reliably follow complex JSON-format instructions).
+All LLM calls go through one function: `_llm_chat(prompt, *, as_json, num_predict, num_ctx,
+timeout)` → `_openai_chat()` (app.py ~5370) — `temperature` 0 by default (`OPENAI_TEMPERATURE`).
+Model: `OPENAI_MODEL` (`.env`, default `gpt-4o-mini`). `num_ctx` is ignored (kept for call-site
+compatibility). JSON mode is used when `as_json`; the prompt is guaranteed to contain the word
+"json" (OpenAI rejects JSON mode otherwise). Failures raise; callers degrade gracefully as before.
+Cached match results are keyed by `_HYBRID_ALGO_VERSION` (currently `hybrid-v10-openai`) — bump it
+whenever the judge prompt/model changes so stale cache rows are recomputed.
 
 ## 1. Resume ingestion & parsing
 
@@ -58,13 +61,13 @@ small models don't reliably follow complex JSON-format instructions).
     "whole left column, then whole right column" concatenation.
 - Contact info (email/phone/name/location) fallback chain when the text layer is unreliable (scans,
   icon-font headers): `_ocr_contact_strip()` (EasyOCR, cached reader via `_get_ocr_reader()`) →
-  `_pymupdf_rawdict_scan()` → `_tesseract_inverted_ocr_text()` → `_ollama_vision_contact_scan()` →
+  `_pymupdf_rawdict_scan()` → `_tesseract_inverted_ocr_text()` → `_llm_vision_contact_scan()` →
   `_pdfplumber_whitetext_scan()` / `_pdfplumber_contact_scan()`.
 
 ### Structured field extraction
 - `parse_resume_with_llm_text(path)` (~4509): the "Resume Intelligence (AI)" path. Extracts raw
   text, detects section headings (`canonical_section_name()`/`SECTION_ALIASES`), slices verbatim
-  content per heading, and asks the LLM (`_ollama_identity_extract`, and a per-field "AI fallback"
+  content per heading, and asks the LLM (`_llm_identity_extract`, and a per-field "AI fallback"
   call) to fill in anything the heading-based slicer couldn't find (commonly `skills`, sometimes
   `exp_yrs`). Returns `(parsed_dict, parser_used)`.
 - `_parse_pdf_quick(path)` (~6079): fast, rule-based, **no AI** — font-based name extraction +
@@ -101,10 +104,10 @@ The one function that produces the final, cached, displayed score.
 1. `keyword_result = calculate_match_score(..., include_title=False)` — grounding facts for the
    LLM prompt (matched/missing skill lists, keyword %).
 2. `_jd_mirroring_risk()` — computed unconditionally, LLM-independent (see §4).
-3. `llm_result = _llm_judge_match(...)` — the real AI judgment (see below). If `None` (Ollama
+3. `llm_result = _llm_judge_match(...)` — the real AI judgment (see below). If `None` (the LLM
    down/timeout/unparseable), falls back to `_holistic_or_default()` with `is_ai_judged: False`,
    `confidence_label: "Low"` — **never cached** (a fallback caching itself would permanently freeze
-   a pair at a low-confidence estimate even after Ollama recovers).
+   a pair at a low-confidence estimate even after the LLM recovers).
 4. If the LLM succeeded: **`fit_percentage` is a deterministic Python-computed weighted sum of the
    9 category scores** — `_CATEGORY_WEIGHTS` (~10013):
 
@@ -204,7 +207,7 @@ LLM.
   `_JD_MIRROR_MIN_MATCHES = 3` matched phrases (avoids a single-coincidence false positive) and
   `_JD_MIRROR_MIN_JD_NGRAMS = 5` (skip JDs too short/generic to judge meaningfully).
 - Computed **regardless of AI-judgment status** — available even on the Top 3 card's provisional
-  estimate (before any LLM call runs) and even when Ollama is down entirely.
+  estimate (before any LLM call runs) and even when the LLM is unavailable.
 
 ## 5. Authenticity Status (`_evaluate_authenticity`, `_AUTHENTICITY_RULES`, ~9787) — authenticity signal #2
 
@@ -251,7 +254,7 @@ no rule overrides the others:
 - **Deliberately kept separate from `fit_percentage`/`category_scores`** — a flagged resume still
   gets an honest skill-match score; this is a flag for a recruiter to verify in interview, never an
   automatic score penalty.
-- If the LLM didn't run at all (Ollama down), `authenticity_status` is `None` ("not assessed"),
+- If the LLM didn't run at all (the LLM down), `authenticity_status` is `None` ("not assessed"),
   never guessed at — same graceful-degradation pattern the rest of the pipeline uses.
 
 ### Why achievements_measurable is one vote, not an absolute override (v7 → v8)
@@ -304,8 +307,8 @@ alongside the missing metrics.
 
 - `trigger_background_ai_assessment(resume_id, jd_ids)` (~near `_get_or_compute_hybrid_match`):
   fire-and-forget — starts **one** `daemon=True` thread that processes the given JDs
-  **sequentially** (never one thread per JD — concurrent local CPU-only LLM calls contend for the
-  same CPU and are slower in aggregate than one at a time). In-process dedup via
+  **sequentially** (never one thread per JD — concurrent LLM calls burn API rate limit and contend for the
+  same resources and are no faster in aggregate than one at a time). In-process dedup via
   `_ai_assessment_in_flight` (a `set()` of `(resume_id, jd_id)` guarded by a `threading.Lock`).
 - `_get_or_compute_hybrid_match()` additionally takes a **Postgres advisory lock**
   (`pg_advisory_lock(resume_id, jd_id)`) — not just an in-process lock — because this dev setup can
@@ -319,7 +322,7 @@ alongside the missing metrics.
     (blocking, via `_get_or_compute_hybrid_match`) — still exists but current templates all use the
     polling endpoint instead; largely superseded.
 - Frontend polling (`profile.html`, `compare_result.html`): `POLL_INTERVAL_MS = 4000`,
-  `MAX_WAIT_MS = 360000` (6 minutes — deliberately exceeds `OLLAMA_TEXT_TIMEOUT`). Cards re-sort
+  `MAX_WAIT_MS = 360000` (6 minutes — deliberately exceeds `OPENAI_TIMEOUT`). Cards re-sort
   themselves by current score after each poll cycle (`resortCards()` in profile.html) so the
   visible order converges to what a full reload would show, without needing one.
 
