@@ -18,7 +18,7 @@ This guard has two layers:
   2. RUNTIME — generates small sample resume PDFs (single-column and two-column) and
                runs the real parse_resume_with_llm_text() over them, asserting it does
                not crash and that core sections are populated. AI/LLM calls are stubbed
-               out so the check is fast and works offline (no Postgres, no Ollama).
+               out so the check is fast and works offline (no Postgres, no the LLM).
 
 Exit code is non-zero on any failure, so a git pre-commit hook can block the commit.
 
@@ -533,7 +533,7 @@ def _summary_only_full_pdf(path):
     employer, dates, a named project, a tool/skill, AND a spoken-language
     mention are all narrated inside one paragraph under a bare "SUMMARY"
     heading. Exercises the new Summary/Profile classifier's call site
-    end-to-end (crash-safety); the stubbed Ollama call returns no buckets,
+    end-to-end (crash-safety); the stubbed the LLM call returns no buckets,
     so this does not assert the classifier's actual extraction quality —
     that's covered by the live smoke test — only that the gate runs without
     crashing and never lets a language leak into Skills."""
@@ -614,9 +614,9 @@ def _stub_out_ai(app):
     deterministic pipeline + crash-safety, not the model."""
     def _noop_chat(prompt, *, as_json=False, num_predict=0, num_ctx=8192, timeout=None):
         return {} if as_json else ""
-    app._ollama_chat = _noop_chat
-    app._OLLAMA_BASE = "http://127.0.0.1:9"   # unreachable → any stray direct call fails fast
-    app._OLLAMA_TEXT_TIMEOUT = 1
+    app._llm_chat = _noop_chat
+    app._OPENAI_BASE = "http://127.0.0.1:9"   # unreachable → any stray direct call fails fast
+    app._OPENAI_TIMEOUT = 1
 
 
 def check_parsing_runtime():

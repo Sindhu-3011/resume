@@ -48,7 +48,7 @@ def _cleanup(conn, *jd_ids):
         conn.execute("DELETE FROM job_description WHERE id = %s", (jd_id,))  # cascades interview_questions
 
 
-def _fixed_ollama_response(*a, **k):
+def _fixed_llm_response(*a, **k):
     return {"questions": [
         {"question": "Q1?", "expected_answer": "A1", "key_points": ["p1", "p2"], "difficulty": "Easy"},
         {"question": "Q2?", "expected_answer": "A2", "key_points": ["p1"], "difficulty": "High"},
@@ -75,9 +75,9 @@ def test_coerce_interview_questions_drops_malformed_and_defaults_difficulty():
 
 
 def test_generate_creates_questions_grouped_by_category():
-    real_ollama_chat = appmod._ollama_chat
+    real_llm_chat = appmod._llm_chat
     try:
-        appmod._ollama_chat = _fixed_ollama_response
+        appmod._llm_chat = _fixed_llm_response
         with appmod.db_conn() as conn:
             _insert_fake_jd(conn, FAKE_JD_ID, "Design Control Consultant",
                              requirements="FDA 21 CFR Part 820, ISO 13485, EU IVDR, DHF, V&V, Risk Management")
@@ -102,16 +102,16 @@ def test_generate_creates_questions_grouped_by_category():
         check("bogus difficulty was defaulted to Medium in storage",
               any(row["difficulty"] == "Medium" for row in rows))
     finally:
-        appmod._ollama_chat = real_ollama_chat
+        appmod._llm_chat = real_llm_chat
         with appmod.db_conn() as conn:
             _cleanup(conn, FAKE_JD_ID)
             conn.commit()
 
 
 def test_regenerate_replaces_rather_than_appends():
-    real_ollama_chat = appmod._ollama_chat
+    real_llm_chat = appmod._llm_chat
     try:
-        appmod._ollama_chat = _fixed_ollama_response
+        appmod._llm_chat = _fixed_llm_response
         with appmod.db_conn() as conn:
             _insert_fake_jd(conn, FAKE_JD_ID, "Validation Engineer")
             conn.commit()
@@ -125,7 +125,7 @@ def test_regenerate_replaces_rather_than_appends():
             rows = conn.execute("SELECT * FROM interview_questions WHERE jd_id = %s", (FAKE_JD_ID,)).fetchall()
         check("regenerating does not duplicate the question set (still 15, not 30)", len(rows) == 15)
     finally:
-        appmod._ollama_chat = real_ollama_chat
+        appmod._llm_chat = real_llm_chat
         with appmod.db_conn() as conn:
             _cleanup(conn, FAKE_JD_ID)
             conn.commit()
@@ -134,9 +134,9 @@ def test_regenerate_replaces_rather_than_appends():
 def test_questions_are_scoped_per_jd_and_never_cross_over():
     """The user's own stated test case: questions generated for one JD must
     never appear when viewing a different JD."""
-    real_ollama_chat = appmod._ollama_chat
+    real_llm_chat = appmod._llm_chat
     try:
-        appmod._ollama_chat = _fixed_ollama_response
+        appmod._llm_chat = _fixed_llm_response
         with appmod.db_conn() as conn:
             _insert_fake_jd(conn, FAKE_JD_ID, "Design Control Consultant")
             _insert_fake_jd(conn, FAKE_JD_ID_2, "Validation Engineer")
@@ -155,18 +155,18 @@ def test_questions_are_scoped_per_jd_and_never_cross_over():
         check("JD 1 has its own questions", len(jd1_ids) == 15)
         check("no row from JD 1 appears under JD 2", all(row["id"] not in jd1_ids for row in jd2_rows))
     finally:
-        appmod._ollama_chat = real_ollama_chat
+        appmod._llm_chat = real_llm_chat
         with appmod.db_conn() as conn:
             _cleanup(conn, FAKE_JD_ID, FAKE_JD_ID_2)
             conn.commit()
 
 
-def test_generate_fails_safely_when_ollama_is_completely_down():
-    real_ollama_chat = appmod._ollama_chat
+def test_generate_fails_safely_when_llm_is_completely_down():
+    real_llm_chat = appmod._llm_chat
     try:
         def _boom(*a, **k):
-            raise RuntimeError("Ollama unavailable")
-        appmod._ollama_chat = _boom
+            raise RuntimeError("the LLM unavailable")
+        appmod._llm_chat = _boom
 
         with appmod.db_conn() as conn:
             _insert_fake_jd(conn, FAKE_JD_ID, "Design Control Consultant")
@@ -187,9 +187,9 @@ def test_generate_fails_safely_when_ollama_is_completely_down():
 
         # The JD page itself must still render normally, not error out.
         r2 = client.get(f"/jd/{FAKE_JD_ID}/interview-questions")
-        check("interview-questions page still renders when Ollama is down", r2.status_code == 200)
+        check("interview-questions page still renders when the LLM is down", r2.status_code == 200)
     finally:
-        appmod._ollama_chat = real_ollama_chat
+        appmod._llm_chat = real_llm_chat
         with appmod.db_conn() as conn:
             _cleanup(conn, FAKE_JD_ID)
             conn.commit()
@@ -263,7 +263,7 @@ def main():
         test_generate_creates_questions_grouped_by_category,
         test_regenerate_replaces_rather_than_appends,
         test_questions_are_scoped_per_jd_and_never_cross_over,
-        test_generate_fails_safely_when_ollama_is_completely_down,
+        test_generate_fails_safely_when_llm_is_completely_down,
         test_add_edit_delete_single_question_round_trip,
         test_add_question_rejects_invalid_category_and_empty_question,
     ]

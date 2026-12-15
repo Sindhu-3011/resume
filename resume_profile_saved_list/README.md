@@ -216,9 +216,12 @@ The app starts on `http://127.0.0.1:5001` in debug mode.
 |---|---|---|
 | `DATABASE_URL` | `postgresql://postgres:postgres@localhost:5432/resume_profiles` | PostgreSQL connection string |
 | `SECRET_KEY` | `resume-profile-secret-key` | Flask session secret |
-| `OLLAMA_BASE_URL` | `http://localhost:11434` | Ollama server URL (AI parse mode) |
-| `OLLAMA_TEXT_MODEL` | `llama3.2:latest` | Ollama model used for resume parsing (e.g. `resume-expert:latest`, `deepseek-r1:8b`) |
-| `OLLAMA_TEXT_TIMEOUT` | `60` | Per-request Ollama timeout (seconds) |
+| `OPENAI_API_KEY` | _(required)_ | OpenAI API key |
+| `OPENAI_BASE_URL` | `https://api.openai.com/v1` | API base URL (any OpenAI-compatible server) |
+| `OPENAI_MODEL` | `gpt-4o-mini` | Model for all LLM calls |
+| `OPENAI_VISION_MODEL` / `OPENAI_EMBEDDING_MODEL` | _(OPENAI_MODEL)_ / `text-embedding-3-small` | Vision + embedding models |
+| `OPENAI_TIMEOUT`, `OPENAI_MAX_RETRIES`, `OPENAI_TEMPERATURE`, `OPENAI_MAX_TOKENS_PARAM`, `OPENAI_MAX_TOKENS_FLOOR`, `OPENAI_REASONING_EFFORT`, `OPENAI_ORG_ID`, `OPENAI_PROJECT_ID` | see `.env` | Tuning knobs |
+| `LLM_BUDGET_SECS` | `500` | Per-resume AI-fallback time budget |
 
 ## Database Schema
 

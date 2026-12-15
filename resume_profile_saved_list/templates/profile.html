@@ -222,8 +222,8 @@
 
     var resumeId = {{ resume.id }};
     var POLL_INTERVAL_MS = 4000;
-    // Generous ceiling that exceeds the backend's own Ollama timeout (see
-    // OLLAMA_TEXT_TIMEOUT, default 300s) with headroom — a real LLM
+    // Generous ceiling that exceeds the backend's own LLM timeout (see
+    // OPENAI_TIMEOUT) with headroom — a real LLM
     // judgment on local hardware can take a couple of minutes, and giving
     // up before the backend would have is what previously showed
     // "unavailable" while the analysis was still healthy and still running.

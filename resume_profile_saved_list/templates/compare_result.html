@@ -208,8 +208,8 @@
     }
     var statusUrl = "{{ url_for('compare_ai_status', resume_id=resume.id, jd_id=jd.id) }}";
     var POLL_INTERVAL_MS = 4000;
-    // Generous ceiling exceeding the backend's own Ollama timeout (see
-    // OLLAMA_TEXT_TIMEOUT, default 300s) with headroom — the previous
+    // Generous ceiling exceeding the backend's own LLM timeout (see
+    // OPENAI_TIMEOUT) with headroom — the previous
     // single-fetch-with-a-90s-abort design gave up on "unavailable" while
     // the analysis was often still healthy and still running server-side.
     var MAX_WAIT_MS = 360000;

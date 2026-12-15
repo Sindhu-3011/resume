@@ -73,7 +73,7 @@ try:
 except ImportError:
     HAS_TESSERACT = False
 
-logging.basicConfig(level=logging.INFO)
+logging.basicConfig(filename="app.log", filemode="a",level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 app = Flask(__name__)
@@ -1891,7 +1891,7 @@ def _apply_two_col_correction(path, raw_text):
     """Try pdfplumber's column-aware extraction and use it in place of
     raw_text if it passes quality checks, else return raw_text unchanged.
 
-    Pure text-level correction (geometric analysis only, no AI/Ollama) — a
+    Pure text-level correction (geometric analysis only, no AI/the LLM) — a
     scrambled 2-column layout corrupts section boundaries just as badly for
     the fast regex parser as it does for the AI path, so this is cheap
     enough to run for BOTH. Originally this correction only ran inside
@@ -5216,48 +5216,46 @@ def merge_resume_data(form_data, parsed_data, overwrite=False):
     return merged
 
 
-# ── Ollama "Resume Intelligence" parser (text LLM) ─────────────────────────────
+# ── OpenAI (ChatGPT API) "Resume Intelligence" parser (text LLM) ───────────────
+#
+# Every setting below comes from .env (see the OPENAI_* block there), so the
+# endpoint, model and tuning knobs can all be changed without touching code.
+# Any OpenAI-compatible server (Azure OpenAI, a proxy, vLLM, ...) works by
+# pointing OPENAI_BASE_URL at it.
 
-_OLLAMA_BASE = os.environ.get(
-    "OLLAMA_BASE_URL",
-    "http://localhost:11434"
-)
+def _env_float_or_none(name, default):
+    raw = os.environ.get(name, default)
+    raw = (raw or "").strip()
+    return float(raw) if raw else None
 
-_TEXT_MODEL = os.environ.get(
-    "OLLAMA_TEXT_MODEL",
-    "llama3.2:latest"
-)
 
-_OLLAMA_TEXT_TIMEOUT = int(
-    os.environ.get("OLLAMA_TEXT_TIMEOUT", "60")
-)
+_OPENAI_BASE = os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1").strip().rstrip("/")
+_OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "").strip()
+_OPENAI_ORG_ID = os.environ.get("OPENAI_ORG_ID", "").strip()
+_OPENAI_PROJECT_ID = os.environ.get("OPENAI_PROJECT_ID", "").strip()
 
-_OLLAMA_KEEP_ALIVE = os.environ.get("OLLAMA_KEEP_ALIVE", "30m")
+logger.info(f"Using OpenAI base URL: {_OPENAI_BASE}")
 
-# GPU-hosted model (Vaisesika internal network, OpenAI-compatible API served
-# via vLLM) — tried first for every text LLM call; falls back to the local
-# Ollama model above if the GPU is unreachable (VPN down, server busy, etc.)
-# so the app keeps working either way. Blank GPU_API_BASE_URL disables the
-# GPU path entirely and always uses Ollama.
-_GPU_BASE = os.environ.get("GPU_API_BASE_URL", "")
-_GPU_MODEL = os.environ.get("GPU_MODEL", "Qwen/Qwen3.8-27B")
-_GPU_TIMEOUT = int(os.environ.get("GPU_TIMEOUT", "15"))
+_TEXT_MODEL = os.environ.get("OPENAI_MODEL", "gpt-4o-mini").strip()
+# Vision model used to read contact details off a rendered image.
+_OPENAI_VISION_MODEL = os.environ.get("OPENAI_VISION_MODEL", "").strip() or _TEXT_MODEL
+_OPENAI_EMBEDDING_MODEL = os.environ.get("OPENAI_EMBEDDING_MODEL", "text-embedding-3-small").strip()
 
-# Circuit breaker: when the GPU host is on a network this process can't
-# reach at all (e.g. the hosted/Azure deployment, which has no route to the
-# office LAN the GPU lives on), every single call would otherwise waste a
-# full _GPU_TIMEOUT on a connection that can never succeed before falling
-# back to Ollama — multiplied by however many sequential calls one request
-# makes (e.g. 5 for interview question generation), that's minutes of pure
-# waiting on a doomed connection. Once a GPU call fails with a connection-level
-# error (not a one-off slow response), skip attempting it for this cooldown
-# window and go straight to Ollama; a later call naturally retries the GPU
-# once the cooldown lapses, so a transient blip or the VPN coming back up
-# recovers on its own without needing a restart.
-_GPU_FAILURE_COOLDOWN = 60
-_gpu_last_failure_ts = 0.0
+_OPENAI_TIMEOUT = int(os.environ.get("OPENAI_TIMEOUT", "60"))
+# Blank → the parameter is omitted (needed for models that only accept the
+# default temperature, e.g. the o-series / gpt-5 family).
+_OPENAI_TEMPERATURE = _env_float_or_none("OPENAI_TEMPERATURE", "0")
+# Newer OpenAI models want "max_completion_tokens"; older / compatible
+# servers want "max_tokens".
+_OPENAI_MAX_TOKENS_PARAM = os.environ.get("OPENAI_MAX_TOKENS_PARAM", "max_completion_tokens").strip()
+# Floor on the output-token budget; callers' num_predict was tuned for small
+# local models, so a reasoning-capable model gets extra headroom.
+_OPENAI_MAX_TOKENS_FLOOR = int(os.environ.get("OPENAI_MAX_TOKENS_FLOOR", "1024"))
+# Blank → omitted. One of: minimal | low | medium | high (reasoning models only).
+_OPENAI_REASONING_EFFORT = os.environ.get("OPENAI_REASONING_EFFORT", "").strip()
+_OPENAI_MAX_RETRIES = int(os.environ.get("OPENAI_MAX_RETRIES", "2"))
 
-_OLLAMA_BUDGET_SECS = int(
+_LLM_BUDGET_SECS = int(
     # Was 10s, tuned back when _AI_FALLBACK had no "projects" entry. A
     # heading-less resume (the case that actually needs more than one of
     # these fallback fields at once) commonly needs both "experience" and
@@ -5272,52 +5270,87 @@ _OLLAMA_BUDGET_SECS = int(
     # place.
     #
     # Bumped 45 -> 500: the heading-less-resume path now makes up to 3
-    # small, chunked Ollama calls for experience plus 1 for projects
+    # small, chunked the LLM calls for experience plus 1 for projects
     # (each with its own 120s timeout) instead of one unified classifier
     # call — see the "2d" block in parse_resume_with_llm_text. 500s
     # comfortably covers all 4 running back to back worst-case (480s)
     # while still leaving a little room for the per-field fallback loop
     # afterward as a safety net.
-    os.environ.get("OLLAMA_BUDGET_SECS", "500")
+    os.environ.get("LLM_BUDGET_SECS", "500")
 )
 
 import requests
 
 
-def get_embedding(text):
-    """
-    Generate embedding vector using Ollama's
-    nomic-embed-text model.
-    """
+def _openai_headers():
+    headers = {"Content-Type": "application/json"}
+    if _OPENAI_API_KEY:
+        headers["Authorization"] = f"Bearer {_OPENAI_API_KEY}"
+    if _OPENAI_ORG_ID:
+        headers["OpenAI-Organization"] = _OPENAI_ORG_ID
+    if _OPENAI_PROJECT_ID:
+        headers["OpenAI-Project"] = _OPENAI_PROJECT_ID
+    return headers
 
+
+def _openai_post(path, body, timeout):
+    """POST `body` to {OPENAI_BASE_URL}{path} and return the decoded JSON.
+
+    Retries (OPENAI_MAX_RETRIES) on 429 / 5xx / connection errors with a short
+    exponential backoff; any other HTTP error is raised immediately.
+    """
+    if not _OPENAI_API_KEY:
+        raise RuntimeError("OPENAI_API_KEY is not set in .env")
+    url = f"{_OPENAI_BASE}{path}"
+    data = json.dumps(body).encode()
+    attempt = 0
+    while True:
+        logger.info(f"OpenAI POST {url} attempt={attempt + 1}")
+        req = urllib.request.Request(url, data=data, headers=_openai_headers(), method="POST")
+        logger.info(f"OpenAI POST {url} attempt {attempt + 1} with body: {body}")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            retryable = e.code == 429 or e.code >= 500
+            if not retryable or attempt >= _OPENAI_MAX_RETRIES:
+                detail = ""
+                try:
+                    detail = e.read().decode("utf-8", "replace")[:300]
+                except Exception:
+                    pass
+                raise RuntimeError(f"OpenAI API HTTP {e.code} from {url}: {detail}") from e
+        except (urllib.error.URLError, TimeoutError, ConnectionError):
+            if attempt >= _OPENAI_MAX_RETRIES:
+                raise
+        attempt += 1
+        time.sleep(min(2 ** attempt, 8))
+
+
+def get_embedding(text):
+    """Generate an embedding vector with the OpenAI embeddings API
+    (model: OPENAI_EMBEDDING_MODEL)."""
     if not text:
         return []
-
-    response = requests.post(
-        f"{_OLLAMA_BASE}/api/embed",
-        json={
-            "model": "nomic-embed-text",
-            "input": text[:8000]
-        },
-        timeout=20
+    result = _openai_post(
+        "/embeddings",
+        {"model": _OPENAI_EMBEDDING_MODEL, "input": text[:8000]},
+        timeout=20,
     )
-
-    response.raise_for_status()
-
-    result = response.json()
-
-    if not result.get("embeddings"):
+    data = result.get("data") or []
+    if not data:
         return []
+    return data[0].get("embedding") or []
 
-    return result["embeddings"][0]
-# ── Pure-Ollama extraction — NO regex field engine in this path ────────────────
+
+# ── Pure-the LLM extraction — NO regex field engine in this path ────────────────
 #
 # A 1B model cannot one-shot a whole resume (it drifts, mislabels, or returns empty
 # above ~1 000 chars of input).  The reliable pattern, confirmed by testing, is:
 #   • feed it small, homogeneous pieces, and
 #   • use flat JSON for short identity fields, plain text for long sections.
 # So we slice the (column-split-cleaned) text into section chunks by heading, then
-# make one small Ollama call per piece.  Ollama does ALL the field extraction; the
+# make one small the LLM call per piece.  the LLM does ALL the field extraction; the
 # only non-LLM step is cutting the text at heading lines.
 
 _BLANK_FIELDS = (
@@ -5334,98 +5367,60 @@ _HEADING_FIELD = {
 }
 
 
-def _ollama_chat(prompt, *, as_json, num_predict, num_ctx=8192, timeout=None):
-    """Single LLM call. Returns the raw assistant string (or {} dict if as_json).
+def _llm_chat(prompt, *, as_json, num_predict, num_ctx=8192, timeout=None):
+    """Single LLM call to the OpenAI (ChatGPT) API. Returns the raw assistant
+    string (or a dict if as_json).
 
-    Tries the GPU-hosted model first (if GPU_API_BASE_URL is configured);
-    falls back to the local Ollama model on any failure (GPU/VPN down,
-    timeout, bad response) so callers always get a best-effort answer
-    rather than a hard failure. Every existing caller (resume parsing,
-    identity extraction, hybrid match judge, interview fitment judge, etc.)
-    goes through this one function, so neither needed to change.
+    Every caller (resume parsing, identity extraction, hybrid match judge,
+    interview fitment judge, etc.) goes through this one function.
+
+    `num_ctx` is accepted only for call-site compatibility (it was a local-model
+    context-window knob and has no OpenAI equivalent).
 
     `timeout` overrides the module-wide default for callers that are known
-    to legitimately run longer — kept opt-in so every other existing caller
-    keeps its original ceiling unchanged.
+    to legitimately run longer.
     """
-    global _gpu_last_failure_ts
-    if _GPU_BASE and (time.time() - _gpu_last_failure_ts) >= _GPU_FAILURE_COOLDOWN:
-        try:
-            return _gpu_chat(prompt, as_json=as_json, num_predict=num_predict, timeout=timeout)
-        except Exception as e:
-            _gpu_last_failure_ts = time.time()
-            logger.warning(f"GPU call failed ({e}); falling back to local Ollama")
-    return _ollama_chat_only(prompt, as_json=as_json, num_predict=num_predict, num_ctx=num_ctx, timeout=timeout)
+    return _openai_chat(prompt, as_json=as_json, num_predict=num_predict, timeout=timeout)
 
 
-def _gpu_chat(prompt, *, as_json, num_predict, timeout=None):
-    """Single call to the GPU-hosted model (OpenAI-compatible /v1/chat/completions
-    served via vLLM). Raises on any failure — the caller (_ollama_chat) catches
-    that and falls back to the local Ollama model, it never surfaces to callers
-    of _ollama_chat directly.
-
-    The model is a "reasoning" model: left to itself, its response includes
-    a separate `reasoning` field (its internal chain-of-thought) alongside
-    `content` (the actual answer) — and for a complex, multi-criteria
-    judgment prompt (e.g. the hybrid-match LLM judge's 9-category + 7-check
-    rubric), confirmed live that this reasoning can run to tens of
-    thousands of characters, consuming the entire token budget and leaving
-    no room for the actual answer regardless of how large that budget is
-    (tested up to 6000 tokens — still not enough). `enable_thinking: False`
-    (a standard option for this model family) turns that off, so every call
-    here answers directly — confirmed live this produces a valid, complete
-    answer in ~13s instead of a runaway/truncated one.
-    """
-    gpu_max_tokens = max(num_predict + 512, 1024)
-    body = {
-        "model": _GPU_MODEL,
-        "messages": [{"role": "user", "content": prompt}],
-        "max_tokens": gpu_max_tokens,
-        "temperature": 0,
-        "chat_template_kwargs": {"enable_thinking": False},
-    }
-    if as_json:
-        body["response_format"] = {"type": "json_object"}
-    url = f"{_GPU_BASE}/v1/chat/completions"
-    logger.info(f"GPU call → {url} model={body['model']} max_tokens={gpu_max_tokens}")
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(body).encode(),
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=timeout or _GPU_TIMEOUT) as r:
-        data = json.loads(r.read())
-    content = (data["choices"][0]["message"].get("content") or "").strip()
-    if not content:
-        raise ValueError("GPU response had empty/null content (likely truncated by max_tokens during reasoning)")
-    if not as_json:
-        return content
-    return json.loads(content)  # raises on bad JSON — triggers fallback to Ollama
-
-
-def _ollama_chat_only(prompt, *, as_json, num_predict, num_ctx=8192, timeout=None):
-    """The original, Ollama-only implementation of _ollama_chat — now also
-    used as the fallback path when the GPU model is unreachable or failing."""
+def _openai_chat(prompt, *, as_json, num_predict, timeout=None):
+    """Single call to the OpenAI Chat Completions API (OPENAI_BASE_URL).
+    Raises on transport/HTTP failure; returns {} (as_json) when the model's
+    reply isn't valid JSON, matching the old local-model behavior."""
+    max_tokens = max(num_predict + 512, _OPENAI_MAX_TOKENS_FLOOR)
+    # OpenAI rejects response_format=json_object with HTTP 400 unless the
+    # word "json" appears somewhere in the messages.
+    if as_json and "json" not in prompt.lower():
+        prompt += "\n\nRespond with a valid JSON object only."
     body = {
         "model": _TEXT_MODEL,
         "messages": [{"role": "user", "content": prompt}],
-        "stream": False,
-        "options": {"temperature": 0, "num_predict": num_predict, "num_ctx": num_ctx},
-        "keep_alive": _OLLAMA_KEEP_ALIVE,
+        _OPENAI_MAX_TOKENS_PARAM: max_tokens,
     }
+    if _OPENAI_TEMPERATURE is not None:
+        body["temperature"] = _OPENAI_TEMPERATURE
+    if _OPENAI_REASONING_EFFORT:
+        body["reasoning_effort"] = _OPENAI_REASONING_EFFORT
     if as_json:
-        body["format"] = "json"
-    url = f"{_OLLAMA_BASE}/api/chat"
-    logger.info(f"Ollama call → {url} model={body['model']}")
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(body).encode(),
-        headers={"Content-Type": "application/json"},
-        method="POST",
+        body["response_format"] = {"type": "json_object"}
+    _t0 = time.monotonic()
+    logger.info(
+        f"OpenAI request → {_OPENAI_BASE}/chat/completions model={_TEXT_MODEL} "
+        f"json={as_json} {_OPENAI_MAX_TOKENS_PARAM}={max_tokens} prompt_chars={len(prompt)} "
+        f"prompt_preview={prompt[:200]!r}"
     )
-    with urllib.request.urlopen(req, timeout=timeout or _OLLAMA_TEXT_TIMEOUT) as r:
-        content = json.loads(r.read()).get("message", {}).get("content", "").strip()
+    try:
+        data = _openai_post("/chat/completions", body, timeout or _OPENAI_TIMEOUT)
+    except Exception as e:
+        logger.error(f"OpenAI request FAILED after {time.monotonic() - _t0:.1f}s: {e}")
+        raise
+    _usage = data.get("usage") or {}
+    logger.info(
+        f"OpenAI response ← {time.monotonic() - _t0:.1f}s "
+        f"prompt_tokens={_usage.get('prompt_tokens')} completion_tokens={_usage.get('completion_tokens')} "
+        f"finish_reason={(data.get('choices') or [{}])[0].get('finish_reason')}"
+    )
+    content = ((data.get("choices") or [{}])[0].get("message", {}).get("content") or "").strip()
     if not as_json:
         return content
     try:
@@ -5497,7 +5492,7 @@ def _identity_value_grounded(field, value, source_text):
     return any(w in text_lower for w in words) if words else False
 
 
-def _ollama_identity_extract(text, missing_fields):
+def _llm_identity_extract(text, missing_fields):
     """Ask the local LLM for identity fields the rule-based parser couldn't find.
 
     Runs on its own — independent of the content-field AI budget below — so heavy
@@ -5516,7 +5511,7 @@ def _ollama_identity_extract(text, missing_fields):
         '"linkedin": ""}\n\nRESUME:\n' + text[:1800]
     )
     try:
-        raw = _ollama_chat(prompt, as_json=True, num_predict=150, num_ctx=2048)
+        raw = _llm_chat(prompt, as_json=True, num_predict=150, num_ctx=2048)
     except Exception as e:
         logger.warning(f"Identity AI extraction failed: {e}")
         return {}
@@ -5794,15 +5789,13 @@ def _tesseract_inverted_ocr_text(path):
         return ""
 
 
-def _ollama_vision_contact_scan(path):
-    """Send the rendered contact bar image to an Ollama vision model to read email/phone.
+def _llm_vision_contact_scan(path):
+    """Send the rendered contact bar image to an OpenAI vision-capable model
+    (OPENAI_VISION_MODEL) to read email/phone.
 
     The dark-background contact bars in styled resumes are NOT in the PDF text layer
     and cannot be read by any text-extraction method.  This function renders the top
-    30 % of page 1 as a PNG, encodes it as base64, and sends it to the first vision-
-    capable model found in Ollama (moondream, llava, bakllava, minicpm-v, etc.).
-
-    To enable: run  `ollama pull moondream`  in a terminal (≈1.7 GB one-time download).
+    30 % of page 1 as a PNG, encodes it as base64 and sends it as an image input.
 
     Returns a dict with 'email' and/or 'phone' keys — only the validated ones.
     """
@@ -5810,27 +5803,15 @@ def _ollama_vision_contact_scan(path):
         import base64
         import io
         import json as _json
-        import requests as _req
         import pymupdf as fitz
         import numpy as np
         from PIL import Image
 
-        # Find a vision-capable model in Ollama
-        _tags = _req.get(f"{_OLLAMA_BASE}/api/tags", timeout=5).json()
-        _vision_kw = ("moondream", "llava", "bakllava", "minicpm-v", "vision",
-                      "qwen2-vl", "gemma3", "pixtral")
-        _vision_models = [
-            m["name"] for m in _tags.get("models", [])
-            if any(kw in m["name"].lower() for kw in _vision_kw)
-        ]
-        if not _vision_models:
-            logger.info(
-                "No vision model found in Ollama — skipping vision contact scan. "
-                "Run: ollama pull moondream"
-            )
+        if not _OPENAI_API_KEY:
+            logger.info("OPENAI_API_KEY not set — skipping vision contact scan.")
             return {}
 
-        vision_model = _vision_models[0]
+        vision_model = _OPENAI_VISION_MODEL
         logger.info(f"Vision model selected: {vision_model}")
 
         # Render top 30 % of page 1 at 200 DPI
@@ -5859,16 +5840,20 @@ def _ollama_vision_contact_scan(path):
 
         payload = {
             "model": vision_model,
-            "messages": [{"role": "user", "content": prompt, "images": [img_b64]}],
-            "stream": False,
-            "options": {"temperature": 0, "num_predict": 80},
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt},
+                    {"type": "image_url",
+                     "image_url": {"url": f"data:image/png;base64,{img_b64}"}},
+                ],
+            }],
+            _OPENAI_MAX_TOKENS_PARAM: max(80 + 512, _OPENAI_MAX_TOKENS_FLOOR),
         }
-        resp = _req.post(
-            f"{_OLLAMA_BASE}/api/chat", json=payload,
-            timeout=_OLLAMA_TEXT_TIMEOUT
-        )
-        resp.raise_for_status()
-        response_text = resp.json().get("message", {}).get("content", "")
+        if _OPENAI_TEMPERATURE is not None:
+            payload["temperature"] = _OPENAI_TEMPERATURE
+        resp = _openai_post("/chat/completions", payload, _OPENAI_TIMEOUT)
+        response_text = ((resp.get("choices") or [{}])[0].get("message", {}).get("content") or "")
         logger.info(f"Vision model raw response: {response_text[:300]!r}")
 
         # Extract JSON from the response
@@ -5894,7 +5879,7 @@ def _ollama_vision_contact_scan(path):
         return found
 
     except Exception as exc:
-        logger.debug(f"_ollama_vision_contact_scan: {exc}")
+        logger.debug(f"_llm_vision_contact_scan: {exc}")
         return {}
 
 
@@ -6130,10 +6115,10 @@ def _reassign_project_specific_bullets(experience_text, projects_text):
 
 
 def parse_resume_with_llm_text(path):
-    """Pure-Ollama resume parsing — no regex field engine.
+    """Pure-the LLM resume parsing — no regex field engine.
 
     1. PDF → clean text (column-split aware).
-    2. One Ollama call extracts the identity header into JSON (name/title/contact) —
+    2. One the LLM call extracts the identity header into JSON (name/title/contact) —
        this is where a model genuinely beats rules, and the short header keeps it fast
        and safe from hallucination.
     3. Content sections are cut from the text at their heading lines and used verbatim
@@ -7413,7 +7398,7 @@ def parse_resume_with_llm_text(path):
     # untimed against that budget, so identity extraction always gets to run.
     _missing_identity = [f for f in _IDENTITY_FIELDS if not result.get(f)]
     if _missing_identity:
-        _identity_fill = _ollama_identity_extract(raw_text, _missing_identity)
+        _identity_fill = _llm_identity_extract(raw_text, _missing_identity)
         for _id_field, _id_val in _identity_fill.items():
             result[_id_field] = _id_val
             logger.info(f"Identity AI filled '{_id_field}': {_id_val}")
@@ -7446,7 +7431,7 @@ def parse_resume_with_llm_text(path):
     import time as _time
     _ai_budget_start = _time.monotonic()
     # Identifies "this exact resume text" for the AI-fallback cache below —
-    # a hit skips the (slow, local-model) Ollama call entirely and reuses the
+    # a hit skips the (slow, local-model) the LLM call entirely and reuses the
     # value extracted the last time this same document was parsed (e.g. the
     # existing preview-then-save flow re-parsing the identical file, or a
     # resume re-uploaded after a failed save).
@@ -7500,7 +7485,7 @@ def parse_resume_with_llm_text(path):
             _cached_exp = _ai_fallback_cache_get(_ai_fallback_text_hash, "experience")
             if _cached_exp:
                 result["experience"] = _cached_exp
-                logger.info("Unstructured-summary experience filled from AI-fallback cache (no Ollama call)")
+                logger.info("Unstructured-summary experience filled from AI-fallback cache (no the LLM call)")
             else:
                 # Chunked rather than one call over the whole text: confirmed
                 # live on this (CPU-only, no GPU) hardware that a single call
@@ -7519,7 +7504,7 @@ def parse_resume_with_llm_text(path):
                 for _ci in range(0, min(len(_unstructured_src), _chunk_size * 3), _chunk_size):
                     _chunk = _unstructured_src[_ci:_ci + _chunk_size]
                     try:
-                        _exp_resp = _ollama_chat(
+                        _exp_resp = _llm_chat(
                             "Extract the work experience from this text by its CONTENT, "
                             "not a heading — there may be no 'Work Experience' label at "
                             "all. Look for employment indicators: company/employer names "
@@ -7552,10 +7537,10 @@ def parse_resume_with_llm_text(path):
             _cached_proj = _ai_fallback_cache_get(_ai_fallback_text_hash, "projects")
             if _cached_proj:
                 result["projects"] = _cached_proj
-                logger.info("Unstructured-summary projects filled from AI-fallback cache (no Ollama call)")
+                logger.info("Unstructured-summary projects filled from AI-fallback cache (no the LLM call)")
             else:
                 try:
-                    _proj_resp = _ollama_chat(
+                    _proj_resp = _llm_chat(
                         "This text has no 'Projects'/'Project Details' section "
                         "— any project work may only be narrated inside work "
                         "experience or a Summary paragraph instead. Identify any "
@@ -7669,14 +7654,14 @@ def parse_resume_with_llm_text(path):
         _cached_val = _ai_fallback_cache_get(_ai_fallback_text_hash, field)
         if _cached_val:
             result[field] = _cached_val
-            logger.info(f"AI fallback for '{field}' filled from cache (no Ollama call)")
+            logger.info(f"AI fallback for '{field}' filled from cache (no the LLM call)")
             continue
-        if _time.monotonic() - _ai_budget_start > _OLLAMA_BUDGET_SECS:
+        if _time.monotonic() - _ai_budget_start > _LLM_BUDGET_SECS:
             logger.warning(f"AI budget exhausted — skipping remaining fallback fields")
             break
         logger.info(f"AI fallback for '{field}'")
         try:
-            raw = _ollama_chat(prompt + ctx_text, as_json=as_json,
+            raw = _llm_chat(prompt + ctx_text, as_json=as_json,
                                num_predict=num_predict, num_ctx=num_ctx)
             if as_json:
                 items = raw.get("skills", []) if isinstance(raw, dict) else []
@@ -7850,15 +7835,15 @@ def parse_resume_with_llm_text(path):
                 result[_tf] = _tv
                 logger.info(f"Tesseract OCR filled '{_tf}': {_tv}")
 
-    # ── 6b. Inverted-image OCR + Ollama extraction ────────────────────────────
+    # ── 6b. Inverted-image OCR + the LLM extraction ────────────────────────────
     # The standard tesseract pass (step 6) renders white-on-dark text which gives
     # Tesseract poor contrast.  This step:
     #   1. Re-renders at 300 DPI and INVERTS the image (dark→light, white→dark).
     #   2. Runs Tesseract on both the inverted RGB image and the inverted red channel
     #      (maximum contrast for navy backgrounds).
     #   3. Tries direct regex on the combined OCR output.
-    #   4. If email/phone are still missing, passes the OCR text to Ollama to
-    #      extract and return them as JSON — Ollama acts as a smart OCR post-processor.
+    #   4. If email/phone are still missing, passes the OCR text to the LLM to
+    #      extract and return them as JSON — the LLM acts as a smart OCR post-processor.
     if str(path).lower().endswith(".pdf") and (not result.get("email") or not result.get("phone")):
         _inv_ocr = _tesseract_inverted_ocr_text(path)
         if _inv_ocr.strip():
@@ -7876,9 +7861,9 @@ def parse_resume_with_llm_text(path):
                         result["phone"] = _ph_inv
                         logger.info(f"Inverted OCR direct phone: {_ph_inv}")
 
-            # Step B: Ollama extracts from OCR text when regex still failed
+            # Step B: the LLM extracts from OCR text when regex still failed
             if not result.get("email") or not result.get("phone"):
-                _ollama_ocr_prompt = (
+                _llm_ocr_prompt = (
                     "The text below was OCR'd from the contact bar of a resume. "
                     "Find the email address and phone number and return ONLY this JSON:\n"
                     "{\"email\": \"the_email@domain.com\", \"phone\": \"+91 XXXX XXX XXX\"}\n\n"
@@ -7889,8 +7874,8 @@ def parse_resume_with_llm_text(path):
                     "OCR TEXT:\n" + _inv_ocr[:600]
                 )
                 try:
-                    _ocr_json = _ollama_chat(
-                        _ollama_ocr_prompt, as_json=True, num_predict=80, num_ctx=1024
+                    _ocr_json = _llm_chat(
+                        _llm_ocr_prompt, as_json=True, num_predict=80, num_ctx=1024
                     )
                     if isinstance(_ocr_json, dict):
                         _oj_email = str(_ocr_json.get("email", "")).strip().rstrip(".,;)")
@@ -7900,34 +7885,34 @@ def parse_resume_with_llm_text(path):
                         )
                         if not result.get("email") and _oj_email and _em_re.match(_oj_email):
                             result["email"] = _oj_email
-                            logger.info(f"Ollama-OCR email: {_oj_email}")
+                            logger.info(f"LLM-OCR email: {_oj_email}")
                         if not result.get("phone") and _oj_phone:
                             _ph_d = re.sub(r"\D", "", _oj_phone)
                             if 10 <= len(_ph_d) <= 15:
                                 result["phone"] = _oj_phone
-                                logger.info(f"Ollama-OCR phone: {_oj_phone}")
+                                logger.info(f"LLM-OCR phone: {_oj_phone}")
                 except Exception as exc:
-                    logger.debug(f"Ollama-OCR extraction: {exc}")
+                    logger.debug(f"LLM-OCR extraction: {exc}")
 
-    # ── 7. Ollama with OCR context ─────────────────────────────────────────────
+    # ── 7. the LLM with OCR context ─────────────────────────────────────────────
     # If Tesseract found partial results or nothing, build a combined context from
-    # Tesseract OCR + raw_text and ask Ollama specifically for the missing fields.
+    # Tesseract OCR + raw_text and ask the LLM specifically for the missing fields.
     # Response is validated strictly — must match email/phone format exactly.
-    _step7_ok = _time.monotonic() - _ai_budget_start <= _OLLAMA_BUDGET_SECS
+    _step7_ok = _time.monotonic() - _ai_budget_start <= _LLM_BUDGET_SECS
     if _step7_ok and str(path).lower().endswith(".pdf") and (not result.get("email") or not result.get("phone")):
         # Build combined context: page-1 simple text + raw_text header
-        _ollama_ctx_parts = []
+        _llm_ctx_parts = []
         try:
             import pymupdf as _fz_mod
             _doc = _fz_mod.open(str(path))
             _p1_simple = _doc[0].get_text("text")
             _doc.close()
             if _p1_simple.strip():
-                _ollama_ctx_parts.append(_p1_simple[:800])
+                _llm_ctx_parts.append(_p1_simple[:800])
         except Exception:
             pass
-        _ollama_ctx_parts.append(raw_text[:800])
-        _ollama_ctx = "\n---\n".join(filter(None, _ollama_ctx_parts))
+        _llm_ctx_parts.append(raw_text[:800])
+        _llm_ctx = "\n---\n".join(filter(None, _llm_ctx_parts))
 
         _valid_email_final = re.compile(
             r'^[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}$'
@@ -7936,10 +7921,10 @@ def parse_resume_with_llm_text(path):
 
         if not result.get("email"):
             try:
-                _r = _ollama_chat(
+                _r = _llm_chat(
                     "The resume below belongs to a person whose email address ends with "
                     ".com or .in. Find and return ONLY the email address — nothing else.\n\n"
-                    "RESUME:\n" + _ollama_ctx,
+                    "RESUME:\n" + _llm_ctx,
                     as_json=False, num_predict=40, num_ctx=2048,
                 )
                 if _r and "@" in _r:
@@ -7947,19 +7932,19 @@ def parse_resume_with_llm_text(path):
                         r'[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}', _r
                     )
                     if (_em and _valid_email_final.match(_em.group())
-                            and _identity_value_grounded("email", _em.group(), _ollama_ctx)):
+                            and _identity_value_grounded("email", _em.group(), _llm_ctx)):
                         result["email"] = _em.group()
-                        logger.info(f"Ollama step-7 email: {result['email']}")
+                        logger.info(f"the LLM step-7 email: {result['email']}")
             except Exception as exc:
-                logger.debug(f"Ollama step-7 email: {exc}")
+                logger.debug(f"the LLM step-7 email: {exc}")
 
         if not result.get("phone"):
             try:
-                _r = _ollama_chat(
+                _r = _llm_chat(
                     "The resume below belongs to a person with an Indian phone number "
                     "starting with +91 or a 10-digit mobile number. "
                     "Return ONLY the phone number — nothing else.\n\n"
-                    "RESUME:\n" + _ollama_ctx,
+                    "RESUME:\n" + _llm_ctx,
                     as_json=False, num_predict=30, num_ctx=2048,
                 )
                 if _r:
@@ -7967,23 +7952,22 @@ def parse_resume_with_llm_text(path):
                     if _ph and _valid_phone_final.match(_ph.group()):
                         _ph_digits = re.sub(r'\D', '', _ph.group())
                         if (10 <= len(_ph_digits) <= 15
-                                and _identity_value_grounded("phone", _ph.group(), _ollama_ctx)):
+                                and _identity_value_grounded("phone", _ph.group(), _llm_ctx)):
                             result["phone"] = _ph.group().strip()
-                            logger.info(f"Ollama step-7 phone: {result['phone']}")
+                            logger.info(f"the LLM step-7 phone: {result['phone']}")
             except Exception as exc:
-                logger.debug(f"Ollama step-7 phone: {exc}")
+                logger.debug(f"the LLM step-7 phone: {exc}")
 
-    # ── 8. Ollama vision model contact scan ───────────────────────────────────
-    # Renders page-1 top 30 % as an image and sends it to a vision-capable Ollama
+    # ── 8. the LLM vision model contact scan ───────────────────────────────────
+    # Renders page-1 top 30 % as an image and sends it to a vision-capable the LLM
     # model (moondream, llava, etc.).  This is the ONLY method that can read
     # email/phone from dark-background contact bars where the text layer is absent.
     #
-    # To activate: run  `ollama pull moondream`  once in your terminal.
     # The code auto-detects any installed vision model — no config needed.
-    if (_time.monotonic() - _ai_budget_start <= _OLLAMA_BUDGET_SECS
+    if (_time.monotonic() - _ai_budget_start <= _LLM_BUDGET_SECS
             and str(path).lower().endswith(".pdf")
             and (not result.get("email") or not result.get("phone"))):
-        _vis = _ollama_vision_contact_scan(path)
+        _vis = _llm_vision_contact_scan(path)
         for _vf, _vv in _vis.items():
             if not result.get(_vf) and _vv:
                 result[_vf] = _vv
@@ -8117,7 +8101,7 @@ def _parse_pdf_quick(path):
 
     Used by bulk compare, where running the AI model on every file would be slow.
     Still applies the pdfplumber 2-column correction (_apply_two_col_correction) —
-    that's geometric analysis only, no AI/Ollama call, so it costs nothing
+    that's geometric analysis only, no AI/the LLM call, so it costs nothing
     close to what skipping AI here is meant to save, and a genuinely
     2-column resume uploaded in bulk needs it just as much as a single one
     does (interleaved Experience/Education/Skills otherwise, regardless of
@@ -8304,7 +8288,7 @@ def edit_resume(resume_id=None):
 
                 sync_skills(conn, resume_id, merged.get("skills", ""))
 
-                # Only worth re-running the (real, Ollama-backed) background
+                # Only worth re-running the (real, the LLM-backed) background
                 # assessment if something that could actually change a match
                 # result changed — Role & Group (shifts which JDs rank in the
                 # top 3) or the content fingerprint (summary/skills/experience/
@@ -8315,7 +8299,7 @@ def edit_resume(resume_id=None):
                 # — confirmed live: this was the exact cause of "editing a
                 # profile got slow," since those calls are genuine local CPU
                 # LLM inference (the GPU is unreachable from this network —
-                # see _GPU_FAILURE_COOLDOWN) and visibly starve every other
+                # see _openai_post retries) and visibly starve every other
                 # request on the same machine, including the very next page
                 # load (profile_detail) Save redirects to.
                 _title_changed = _prev_title != merged.get("title")
@@ -11085,7 +11069,7 @@ def _parse_and_insert_resume(p, role_group, department, requirement_id, jd_id, j
     callers catch and report those per-file.
     """
     ext = p.suffix.lower().lstrip('.')
-    # Bulk uploads use the fast regex/heading parser only — no Ollama calls
+    # Bulk uploads use the fast regex/heading parser only — no the LLM calls
     # at all. A bulk batch runs every file sequentially inside one request,
     # so per-file AI latency multiplies across the whole batch; skipping AI
     # here restores the original bulk-upload speed. Single-profile uploads
@@ -11099,7 +11083,7 @@ def _parse_and_insert_resume(p, role_group, department, requirement_id, jd_id, j
     # above all — confirmed live missing on resumes whose address sits
     # outside the regex-only header scan, e.g. a 2-column PDF layout that
     # interleaves a sidebar contact block into the main text, or a town name
-    # not in the hardcoded city/state list — see _ollama_identity_extract).
+    # not in the hardcoded city/state list — see _llm_identity_extract).
     # Deliberately NOT the full parse_resume_with_llm_text path (used by
     # single-profile "Add Profile"): that re-parses summary/experience/
     # skills too, which is exactly the per-file latency the comment above
@@ -11110,7 +11094,7 @@ def _parse_and_insert_resume(p, role_group, department, requirement_id, jd_id, j
     _missing_id_fields = [f for f in _IDENTITY_FIELDS if not parsed_data.get(f)]
     if _missing_id_fields:
         try:
-            _id_fill = _ollama_identity_extract(extract_resume_text(p, ext), _missing_id_fields)
+            _id_fill = _llm_identity_extract(extract_resume_text(p, ext), _missing_id_fields)
             for _f, _v in _id_fill.items():
                 parsed_data[_f] = _v
         except Exception as e:
@@ -11759,7 +11743,7 @@ def ensure_ai_fallback_cache_table(conn):
     point is to recognize "this is the same document text we already ran the
     (slow, local-model) fallback against," which also naturally covers the
     existing preview-then-save flow re-parsing the identical file. A cache
-    hit skips the Ollama call entirely; a miss runs it once and writes the
+    hit skips the the LLM call entirely; a miss runs it once and writes the
     result here for next time."""
     conn.execute("""
         CREATE TABLE IF NOT EXISTS ai_fallback_cache (
@@ -12852,7 +12836,7 @@ def _evaluate_authenticity(resume_dict, consistency_checks):
     useless for differentiating candidates.
 
     `consistency_checks` is the raw dict the LLM returned (or None if the
-    LLM judge didn't run at all — Ollama down). Each of the 7 LLM-judged
+    LLM judge didn't run at all — the LLM down). Each of the 7 LLM-judged
     keys may individually be missing/malformed without invalidating the
     rest, same graceful-degradation spirit as the old evidence_depth field.
 
@@ -13228,7 +13212,7 @@ _CONFIDENCE_SELF_WEIGHT = 0.35
 # so a version bump makes every existing cache entry a miss and forces a
 # fresh, correctly-computed re-assessment instead of serving an old model's
 # number under the new UI.
-_HYBRID_ALGO_VERSION = "hybrid-v9-gpu-model"
+_HYBRID_ALGO_VERSION = "hybrid-v10-openai"
 
 
 def _resume_match_fingerprint(resume_dict):
@@ -13305,7 +13289,7 @@ def _coerce_str_list(value, limit):
 
 
 def _coerce_interview_questions(raw, category):
-    """Validate/coerce one category's raw Ollama response into a list of
+    """Validate/coerce one category's raw the LLM response into a list of
     plain question dicts, dropping any individual malformed entry rather
     than failing the whole category — same graceful-degradation spirit as
     the rest of this codebase's LLM-output handling (see _coerce_str_list).
@@ -13339,7 +13323,7 @@ def _coerce_interview_questions(raw, category):
 
 
 def _llm_judge_match(resume_dict, jd_dict, keyword_result):
-    """Asks the local Ollama model to judge JD/resume fit as a human recruiter
+    """Asks the local the LLM model to judge JD/resume fit as a human recruiter
     would — but instead of one opaque "fit_percentage", it scores each of the
     9 named categories in _CATEGORY_WEIGHTS independently (0-100), using
     contextual/semantic judgment rather than literal keyword matching (that's
@@ -13352,7 +13336,7 @@ def _llm_judge_match(resume_dict, jd_dict, keyword_result):
 
     Returns None (never raises) if the model is unreachable, times out, or
     returns something we can't make sense of — callers fall back to the
-    pure-heuristic score in that case, same as every other Ollama caller here.
+    pure-heuristic score in that case, same as every other the LLM caller here.
     """
     jd_text = "\n".join(f"{label}: {str(jd_dict.get(key) or '')[:1500]}" for label, key in [
         ("Title", "title"), ("Role", "role"), ("Skills", "skills"),
@@ -13476,7 +13460,7 @@ def _llm_judge_match(resume_dict, jd_dict, keyword_result):
     )
 
     try:
-        # On CPU-only Ollama, generation time scales with num_predict — 850
+        # On CPU-only the LLM, generation time scales with num_predict — 850
         # output tokens covers 9 category scores, 7 consistency-check
         # objects, a short rationale, and a handful of short phrases with
         # headroom, without the runaway cost of an unbounded cap. This now
@@ -13484,7 +13468,7 @@ def _llm_judge_match(resume_dict, jd_dict, keyword_result):
         # locked, see _get_or_compute_hybrid_match), not repeatedly per page
         # view, so this cap is about output quality, not working around
         # being called repeatedly.
-        raw = _ollama_chat(prompt, as_json=True, num_predict=850, num_ctx=8192)
+        raw = _llm_chat(prompt, as_json=True, num_predict=850, num_ctx=8192)
     except Exception as e:
         logger.warning(f"LLM judge call failed: {e}", exc_info=True)
         return None
@@ -13548,7 +13532,7 @@ def _hybrid_match(resume_dict, jd_dict):
     """The primary "AI Assessment": keyword checklist + LLM-as-judge, blended.
     Never raises and never returns None — falls back to the pure-heuristic
     _holistic_or_default() (with a Low confidence badge) if the LLM judge is
-    unavailable, so a down/slow Ollama server degrades the UX rather than
+    unavailable, so a down/slow the LLM server degrades the UX rather than
     breaking it.
 
     The returned dict always carries `is_ai_judged`: True only when the real
@@ -13556,7 +13540,7 @@ def _hybrid_match(resume_dict, jd_dict):
     cache this result (see _store_hybrid_match) must only persist it when
     is_ai_judged is True — caching a fallback would otherwise permanently
     freeze that resume/JD pair at a low-confidence keyword-only estimate even
-    after Ollama comes back, since a cache hit is never re-checked against a
+    after the LLM comes back, since a cache hit is never re-checked against a
     live LLM again.
     """
     # include_title=False: this keyword scan feeds the LLM's grounding facts
@@ -13567,7 +13551,7 @@ def _hybrid_match(resume_dict, jd_dict):
     keyword_result = calculate_match_score(resume_dict, jd_dict, include_title=False)
     llm_result = _llm_judge_match(resume_dict, jd_dict, keyword_result)
     # Pure string comparison, no LLM involved — computed regardless of
-    # whether the AI judge succeeded, so the fallback path (Ollama down)
+    # whether the AI judge succeeded, so the fallback path (the LLM down)
     # still surfaces this flag instead of losing it entirely.
     jd_mirroring = _jd_mirroring_risk(resume_dict, jd_dict)
 
@@ -13676,7 +13660,7 @@ def _read_cached_hybrid_match(conn, resume, jd):
     """Read-only lookup into ai_match_cache. Returns the cached hybrid
     assessment dict if a genuine AI-judged result exists and is still fresh
     (neither side edited since it was computed, same algo version) — else
-    None. Never computes or blocks on Ollama; callers that need a result even
+    None. Never computes or blocks on the LLM; callers that need a result even
     when nothing is cached should use _get_or_compute_hybrid_match() instead.
 
     This is the single place that decides whether a cached row counts —
@@ -14843,10 +14827,10 @@ def jd_top_matches(jd_id):
 # own template. Never touches resume parsing, JD matching, ai_match_cache, or
 # any existing Profile/Resume screen.
 
-# Per-category Ollama calls needed to reach the user's 25-question spec
+# Per-category the LLM calls needed to reach the user's 25-question spec
 # (10 Technical / 5 Functional / 5 Scenario / 5 Behavioral). Each call asks
 # for at most 5 questions — found live (2026-08-12) that a single 10-question
-# call reliably TIMED OUT at 180s on CPU-only Ollama while every 5-question
+# call reliably TIMED OUT at 180s on CPU-only the LLM while every 5-question
 # call succeeded comfortably, so Technical is split into two 5-question
 # calls rather than raised to a much longer timeout. This also follows this
 # codebase's established lesson that a small local model is far less
@@ -14884,10 +14868,10 @@ def _build_jd_text_for_questions(jd_dict):
 
 
 def _generate_interview_questions_for_category(jd_text, category, count):
-    """One Ollama call for one category. Returns a list of coerced question
+    """One the LLM call for one category. Returns a list of coerced question
     dicts (possibly empty if the model fails or returns nothing usable) —
-    never raises for bad/malformed JSON (mirrors _ollama_chat's own
-    contract), only for a genuine call failure (Ollama down/timeout), which
+    never raises for bad/malformed JSON (mirrors _llm_chat's own
+    contract), only for a genuine call failure (the LLM down/timeout), which
     the caller catches.
     """
     style_hint = _INTERVIEW_QUESTION_STYLE_HINTS.get(category, "")
@@ -14910,13 +14894,13 @@ def _generate_interview_questions_for_category(jd_text, category, count):
     # default) and comfortably covered 5 questions there — but the
     # GPU-hosted model (Qwen3.8-27B, far more verbose per answer) was
     # confirmed live hitting this cap mid-answer on every single call,
-    # producing truncated/invalid JSON that _gpu_chat can't parse. Every
+    # producing truncated/invalid JSON that the JSON parser can't parse. Every
     # category was silently falling back to the slow local model as a
     # result — the GPU path never actually succeeded even when the GPU
     # itself was reachable, which is what made generation take minutes
     # instead of the ~15s/call the GPU is capable of. 2200 gives the longer
     # model's answers + key_points room to finish within one response.
-    raw = _ollama_chat(prompt, as_json=True, num_predict=2200, num_ctx=8192, timeout=180)
+    raw = _llm_chat(prompt, as_json=True, num_predict=2200, num_ctx=8192, timeout=180)
     return _coerce_interview_questions(raw, category)
 
 
@@ -14964,7 +14948,7 @@ def generate_interview_questions(jd_id):
 
     A batch that comes back empty (model failure/timeout for just that
     call) is simply omitted rather than failing the whole request; only a
-    total Ollama outage (every batch empty) is reported as an error.
+    total the LLM outage (every batch empty) is reported as an error.
 
     Gated on view_jd (not write_jd): every role that can view a JD at all
     can trigger its own one-time auto-generation (see interview_questions.html's
@@ -15722,7 +15706,7 @@ def _transcript_candidate_mismatch(candidate_full_name, filename, transcript_tex
 
 
 def _coerce_fitment_result(raw):
-    """Validate/coerce the raw Ollama response into a plain result dict, or
+    """Validate/coerce the raw the LLM response into a plain result dict, or
     None if the response is unusable — same graceful-degradation contract
     as _coerce_interview_questions/_llm_judge_match: a malformed response
     is treated as "the model didn't give us anything useful," never raised.
@@ -15742,7 +15726,7 @@ def _coerce_fitment_result(raw):
 
 
 def _llm_judge_interview_fitment(transcript_text, jd_dict):
-    """Asks the local Ollama model to judge how well an interview transcript
+    """Asks the local the LLM model to judge how well an interview transcript
     demonstrates fitment for a JD — same one-call, bare-JSON-placeholder
     prompt shape already proven reliable for this model in
     _llm_judge_match/_generate_interview_questions_for_category (a concrete,
@@ -15755,7 +15739,7 @@ def _llm_judge_interview_fitment(transcript_text, jd_dict):
     timeout — long enough to cover a full interview's substance, not a
     guarantee of reading every word of a multi-hour transcript verbatim.
 
-    Returns None (never raises) if Ollama is unreachable, times out, or
+    Returns None (never raises) if the LLM is unreachable, times out, or
     returns something unusable — caller leaves the transcript row
     un-judged rather than showing a fabricated verdict.
     """
@@ -15781,7 +15765,7 @@ def _llm_judge_interview_fitment(transcript_text, jd_dict):
         "transcript actually addressed JD-relevant topics>}"
     )
     try:
-        raw = _ollama_chat(prompt, as_json=True, num_predict=500, num_ctx=8192, timeout=180)
+        raw = _llm_chat(prompt, as_json=True, num_predict=500, num_ctx=8192, timeout=180)
     except Exception as e:
         logger.warning(f"Interview fitment judge call failed: {e}", exc_info=True)
         return None

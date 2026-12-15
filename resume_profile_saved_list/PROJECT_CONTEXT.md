@@ -37,10 +37,12 @@ descriptions (JDs), and get an AI-assisted match score between them. Tracks the 
 | `DATABASE_URL` | Postgres connection string | — |
 | `SECRET_KEY` | Flask session signing key | `"resume-profile-secret-key"` |
 | `SESSION_TIMEOUT_MINUTES` | Inactivity logout window | `15` |
-| `OLLAMA_BASE_URL` | Ollama server base URL | `http://localhost:11434` |
-| `OLLAMA_TEXT_MODEL` | Model name for all LLM calls | `llama3.2:latest` (actual `.env`: `phi4-mini:latest`) |
-| `OLLAMA_TEXT_TIMEOUT` | Per-call timeout (seconds) | `60` (actual `.env`: `300`) |
-| `OLLAMA_BUDGET_SECS` | (secondary budget knob, some callers) | `10` |
+| `OPENAI_API_KEY` | _(required)_ | OpenAI API key |
+| `OPENAI_BASE_URL` | `https://api.openai.com/v1` | API base URL (any OpenAI-compatible server) |
+| `OPENAI_MODEL` | `gpt-4o-mini` | Model for all LLM calls |
+| `OPENAI_VISION_MODEL` / `OPENAI_EMBEDDING_MODEL` | _(OPENAI_MODEL)_ / `text-embedding-3-small` | Vision + embedding models |
+| `OPENAI_TIMEOUT`, `OPENAI_MAX_RETRIES`, `OPENAI_TEMPERATURE`, `OPENAI_MAX_TOKENS_PARAM`, `OPENAI_MAX_TOKENS_FLOOR`, `OPENAI_REASONING_EFFORT`, `OPENAI_ORG_ID`, `OPENAI_PROJECT_ID` | see `.env` | Tuning knobs |
+| `LLM_BUDGET_SECS` | `500` | Per-resume AI-fallback time budget |
 
 ## 4. Database schema
 

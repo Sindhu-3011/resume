@@ -7,7 +7,7 @@ Plain-Python, no pytest dependency — run directly:
 Covers the bugs found and fixed this session:
   1. _unwrap_category_score handles the small-model quirk where a category
      score comes back wrapped as {"description": 60} instead of plain 60 —
-     the actual failure mode observed live against the configured Ollama
+     the actual failure mode observed live against the configured the LLM
      model, which previously made every real AI assessment fail validation
      and silently fall back.
   2. Saving a resume no longer triggers the wasteful per-JD embedding calls
@@ -22,7 +22,7 @@ thread it spawns is killed the instant the script exits — these tests use
 a short `time.sleep()` after triggering (with a mocked, near-instant LLM
 call) to give the background thread a real chance to finish before the
 process ends. The live, long-running server was separately verified by
-hand against the real Ollama model (see conversation notes); this suite
+hand against the real the LLM model (see conversation notes); this suite
 locks in the same logic deterministically and fast.
 """
 
@@ -80,9 +80,9 @@ def test_llm_judge_recovers_from_nested_category_dicts():
         "verdict": "Good Match", "rationale": "test", "strengths": ["x"],
         "concerns": "", "suggested_roles": [], "confidence": 80, "confidence_reason": "",
     }
-    real_ollama_chat = appmod._ollama_chat
+    real_llm_chat = appmod._llm_chat
     try:
-        appmod._ollama_chat = lambda *a, **k: quirky_response
+        appmod._llm_chat = lambda *a, **k: quirky_response
         result = appmod._llm_judge_match(
             {"title": "x"}, {"title": "y"},
             {"matched_skills": [], "missing_skills": [], "match_percentage": 0, "total_jd_requirements": 0},
@@ -92,7 +92,7 @@ def test_llm_judge_recovers_from_nested_category_dicts():
             check("skills score correctly unwrapped to 82", result["category_scores"]["skills"] == 82)
             check("regulatory score correctly unwrapped to 88", result["category_scores"]["regulatory"] == 88)
     finally:
-        appmod._ollama_chat = real_ollama_chat
+        appmod._llm_chat = real_llm_chat
 
 
 def test_poisoned_example_scores_are_rejected():
@@ -108,16 +108,16 @@ def test_poisoned_example_scores_are_rejected():
         "verdict": "Good Match", "rationale": "test", "strengths": ["x"],
         "concerns": "", "suggested_roles": [], "confidence": 80, "confidence_reason": "",
     }
-    real_ollama_chat = appmod._ollama_chat
+    real_llm_chat = appmod._llm_chat
     try:
-        appmod._ollama_chat = lambda *a, **k: poisoned_response
+        appmod._llm_chat = lambda *a, **k: poisoned_response
         result = appmod._llm_judge_match(
             {"title": "x"}, {"title": "y"},
             {"matched_skills": [], "missing_skills": [], "match_percentage": 0, "total_jd_requirements": 0},
         )
         check("exact poisoned-example scores are rejected as invalid (None)", result is None)
     finally:
-        appmod._ollama_chat = real_ollama_chat
+        appmod._llm_chat = real_llm_chat
 
     # A near-miss (one category off by one) must NOT be rejected — the
     # tripwire is an exact-match check, not a fuzzy one, so genuine
@@ -130,18 +130,18 @@ def test_poisoned_example_scores_are_rejected():
         "concerns": "", "suggested_roles": [], "confidence": 80, "confidence_reason": "",
     }
     try:
-        appmod._ollama_chat = lambda *a, **k: near_miss_response
+        appmod._llm_chat = lambda *a, **k: near_miss_response
         result = appmod._llm_judge_match(
             {"title": "x"}, {"title": "y"},
             {"matched_skills": [], "missing_skills": [], "match_percentage": 0, "total_jd_requirements": 0},
         )
         check("a near-miss (not an exact copy) is still accepted", result is not None)
     finally:
-        appmod._ollama_chat = real_ollama_chat
+        appmod._llm_chat = real_llm_chat
 
 
 def test_save_does_not_call_wasteful_embedding_rebuild():
-    """rebuild_role_match_cache() (per-JD Ollama embedding calls, for a
+    """rebuild_role_match_cache() (per-JD the LLM embedding calls, for a
     table with no reader) must no longer be called from the resume Save
     path — that was the main reason Save used to be slow. Uses a disposable
     resume this test creates and deletes itself — never touches real data.
@@ -149,7 +149,7 @@ def test_save_does_not_call_wasteful_embedding_rebuild():
     can't race a real background thread against later tests (a real one
     would keep running past this test's mock-restoration, and could pick up
     whatever mock happens to be active in a *different* test at the moment
-    it actually calls Ollama).
+    it actually calls the LLM).
     """
     real_get_embedding = appmod.get_embedding
     real_trigger = appmod.trigger_background_ai_assessment
@@ -203,7 +203,7 @@ def test_save_with_attached_file_does_not_reparse_with_llm():
     same file (browsers keep a file input's value until cleared), and
     edit_resume() used to unconditionally re-run the full LLM/OCR parse on
     it a second time — confirmed live to make a single Save take ~2.5
-    minutes (OCR + two Ollama calls) even though merge_resume_data(...,
+    minutes (OCR + two the LLM calls) even though merge_resume_data(...,
     overwrite=False) discards nearly all of that second parse's output
     since form_data already has it. Save must now only use the fast,
     non-AI quick-parse as a gap-filler, never parse_resume_with_llm_text.

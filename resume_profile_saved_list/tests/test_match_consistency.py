@@ -12,7 +12,7 @@ Roles" disagree or get stuck:
      of three copies at different cutoffs.
   2. _hybrid_match's fallback path (LLM unreachable/timed out) is flagged
      is_ai_judged=False and is never persisted to ai_match_cache — a slow
-     or offline Ollama used to get permanently cached as the final answer.
+     or offline the LLM used to get permanently cached as the final answer.
   3. A legacy/pre-fix cache row (no is_ai_judged marker) is treated as a
      miss and recomputed, instead of served forever as stale data.
   4. _rank_top_jd_matches (Top 3 cards) prefers a cached AI-judged result
@@ -186,7 +186,7 @@ def test_title_excluded_from_ai_matching_and_cache_stays_valid_across_title_edit
 
     captured_prompts = []
 
-    def fake_ollama_chat(prompt, **kwargs):
+    def fake_llm_chat(prompt, **kwargs):
         captured_prompts.append(prompt)
         return {
             "category_scores": {cat: 70 for cat in appmod._CATEGORY_WEIGHTS},
@@ -194,14 +194,14 @@ def test_title_excluded_from_ai_matching_and_cache_stays_valid_across_title_edit
             "suggested_roles": [], "confidence": 80, "confidence_reason": "",
         }
 
-    real_ollama_chat = appmod._ollama_chat
+    real_llm_chat = appmod._llm_chat
     try:
-        appmod._ollama_chat = fake_ollama_chat
+        appmod._llm_chat = fake_llm_chat
         keyword_result = appmod.calculate_match_score(resume_a, jd, include_title=False)
         appmod._llm_judge_match(resume_a, jd, keyword_result)
         appmod._llm_judge_match(resume_b, jd, keyword_result)
     finally:
-        appmod._ollama_chat = real_ollama_chat
+        appmod._llm_chat = real_llm_chat
 
     check("2 LLM calls captured", len(captured_prompts) == 2)
     if len(captured_prompts) == 2:
@@ -249,9 +249,9 @@ def test_incomplete_category_scores_rejected_not_silently_averaged():
     must return None (triggering the heuristic fallback) rather than silently
     computing a weighted sum over partial data, which would be a wrong number
     presented with the same confidence as a complete judgment."""
-    real_ollama_chat = appmod._ollama_chat
+    real_llm_chat = appmod._llm_chat
     try:
-        appmod._ollama_chat = lambda *a, **k: {
+        appmod._llm_chat = lambda *a, **k: {
             "category_scores": {"skills": 80, "tools": 70},  # 7 categories missing
             "verdict": "Good Match", "rationale": "", "strengths": [], "concerns": "",
             "suggested_roles": [], "confidence": 80, "confidence_reason": "",
@@ -262,7 +262,7 @@ def test_incomplete_category_scores_rejected_not_silently_averaged():
         )
         check("incomplete category_scores causes _llm_judge_match to return None", result is None)
     finally:
-        appmod._ollama_chat = real_ollama_chat
+        appmod._llm_chat = real_llm_chat
 
 
 _ALL_SOFT_CHECKS_PASS = {
@@ -270,23 +270,23 @@ _ALL_SOFT_CHECKS_PASS = {
 }
 
 
-def test_ollama_down_leaves_authenticity_unassessed():
-    """When the LLM judge doesn't run at all (Ollama down / call failed),
+def test_llm_down_leaves_authenticity_unassessed():
+    """When the LLM judge doesn't run at all (the LLM down / call failed),
     _hybrid_match falls back to the heuristic path — authenticity_status
     must be None ("not assessed"), never guessed at, while the real
     fit_percentage/verdict still come back from the fallback."""
-    real_ollama_chat = appmod._ollama_chat
+    real_llm_chat = appmod._llm_chat
     try:
         def _boom(*a, **k):
-            raise RuntimeError("Ollama unavailable")
-        appmod._ollama_chat = _boom
+            raise RuntimeError("the LLM unavailable")
+        appmod._llm_chat = _boom
         hybrid = appmod._hybrid_match({"title": "x", "skills": "Python"}, {"title": "y", "skills": "Python"})
         check("fallback path still returns a fit_percentage", hybrid.get("fit_percentage") is not None)
         check("is_ai_judged is False on the fallback path", hybrid["is_ai_judged"] is False)
         check("authenticity_status is None (not assessed), not a fallback guess",
               hybrid["authenticity_status"] is None)
     finally:
-        appmod._ollama_chat = real_ollama_chat
+        appmod._llm_chat = real_llm_chat
 
 
 def test_missing_consistency_checks_flags_insufficient_signal():
@@ -296,9 +296,9 @@ def test_missing_consistency_checks_flags_insufficient_signal():
     isn't evidence of consistency). Fewer than 4 of 7 usable soft checks
     should flag "Needs Manual Verification" with an insufficient-signal
     reason, while the real match assessment still stands."""
-    real_ollama_chat = appmod._ollama_chat
+    real_llm_chat = appmod._llm_chat
     try:
-        appmod._ollama_chat = lambda *a, **k: {
+        appmod._llm_chat = lambda *a, **k: {
             "category_scores": {cat: 70 for cat in appmod._CATEGORY_WEIGHTS},
             "verdict": "Good Match", "rationale": "x", "strengths": [], "concerns": "",
             "suggested_roles": [], "confidence": 80, "confidence_reason": "",
@@ -317,7 +317,7 @@ def test_missing_consistency_checks_flags_insufficient_signal():
         check("insufficient signal flags Needs Manual Verification, not a silent Likely Genuine",
               hybrid["authenticity_status"] == "Needs Manual Verification")
     finally:
-        appmod._ollama_chat = real_ollama_chat
+        appmod._llm_chat = real_llm_chat
 
 
 def test_authenticity_likely_genuine_when_all_checks_pass():
@@ -327,9 +327,9 @@ def test_authenticity_likely_genuine_when_all_checks_pass():
     the same guarantee every other field in ai_match_cache already has."""
     resume = {"title": "x", "skills": "Python", "experience": _GENUINE_QUANT_EXPERIENCE, "projects": ""}
     jd = {"title": "y", "skills": "Python"}
-    real_ollama_chat = appmod._ollama_chat
+    real_llm_chat = appmod._llm_chat
     try:
-        appmod._ollama_chat = lambda *a, **k: {
+        appmod._llm_chat = lambda *a, **k: {
             "category_scores": {cat: 70 for cat in appmod._CATEGORY_WEIGHTS},
             "verdict": "Good Match", "rationale": "x", "strengths": [], "concerns": "",
             "suggested_roles": [], "confidence": 80, "confidence_reason": "",
@@ -340,7 +340,7 @@ def test_authenticity_likely_genuine_when_all_checks_pass():
         check("reasons_positive lists all 8 rule labels", len(hybrid["authenticity_reasons_positive"]) > 0)
         check("reasons_negative is empty", hybrid["authenticity_reasons_negative"] == [])
     finally:
-        appmod._ollama_chat = real_ollama_chat
+        appmod._llm_chat = real_llm_chat
 
     now = datetime.datetime.now(datetime.timezone.utc)
     resume_row = {"id": FAKE_RESUME_ID, "updated_at": now, "title": "x", "skills": "Python"}
@@ -368,11 +368,11 @@ def test_authenticity_soft_threshold():
     an otherwise clean, quantified resume should not flag it, but two should."""
     resume = {"title": "x", "skills": "Python", "experience": _GENUINE_QUANT_EXPERIENCE, "projects": ""}
     jd = {"title": "y", "skills": "Python"}
-    real_ollama_chat = appmod._ollama_chat
+    real_llm_chat = appmod._llm_chat
     try:
         one_failure = dict(_ALL_SOFT_CHECKS_PASS)
         one_failure["timeline_consistent"] = {"pass": False, "reason": "Dates overlap slightly."}
-        appmod._ollama_chat = lambda *a, **k: {
+        appmod._llm_chat = lambda *a, **k: {
             "category_scores": {cat: 70 for cat in appmod._CATEGORY_WEIGHTS},
             "verdict": "Good Match", "rationale": "x", "strengths": [], "concerns": "",
             "suggested_roles": [], "confidence": 80, "confidence_reason": "",
@@ -383,7 +383,7 @@ def test_authenticity_soft_threshold():
 
         two_failures = dict(one_failure)
         two_failures["no_major_contradictions"] = {"pass": False, "reason": "Conflicting job titles."}
-        appmod._ollama_chat = lambda *a, **k: {
+        appmod._llm_chat = lambda *a, **k: {
             "category_scores": {cat: 70 for cat in appmod._CATEGORY_WEIGHTS},
             "verdict": "Good Match", "rationale": "x", "strengths": [], "concerns": "",
             "suggested_roles": [], "confidence": 80, "confidence_reason": "",
@@ -394,7 +394,7 @@ def test_authenticity_soft_threshold():
         check("negative reasons carry the specific concern text, not a generic label",
               "Dates overlap slightly." in hybrid2["authenticity_reasons_negative"])
     finally:
-        appmod._ollama_chat = real_ollama_chat
+        appmod._llm_chat = real_llm_chat
 
 
 # A real fabricated resume found live on 2026-08-07 ("PRIYA NARAYANAN"): real
@@ -455,9 +455,9 @@ def test_authenticity_zero_quant_alone_is_not_enough_to_flag():
     }
     jd = {"title": "y", "skills": "Design Control, FDA 21 CFR Part 820, ISO 13485"}
 
-    real_ollama_chat = appmod._ollama_chat
+    real_llm_chat = appmod._llm_chat
     try:
-        appmod._ollama_chat = lambda *a, **k: {
+        appmod._llm_chat = lambda *a, **k: {
             "category_scores": {cat: 75 for cat in appmod._CATEGORY_WEIGHTS},
             "verdict": "Strong Match", "rationale": "x", "strengths": [], "concerns": "",
             "suggested_roles": [], "confidence": 80, "confidence_reason": "",
@@ -469,7 +469,7 @@ def test_authenticity_zero_quant_alone_is_not_enough_to_flag():
         check("achievements_measurable is still recorded as failed in the debug trail",
               result["authenticity_rules"]["achievements_measurable"]["pass"] is False)
     finally:
-        appmod._ollama_chat = real_ollama_chat
+        appmod._llm_chat = real_llm_chat
 
 
 def test_authenticity_flags_fabricated_resume_when_a_second_check_also_fails():
@@ -488,11 +488,11 @@ def test_authenticity_flags_fabricated_resume_when_a_second_check_also_fails():
     }
     jd = {"title": "y", "skills": "Design Control, FDA 21 CFR Part 820, ISO 13485"}
 
-    real_ollama_chat = appmod._ollama_chat
+    real_llm_chat = appmod._llm_chat
     try:
         checks = dict(_ALL_SOFT_CHECKS_PASS)
         checks["projects_realistic"] = {"pass": False, "reason": "Projects read as generic filler."}
-        appmod._ollama_chat = lambda *a, **k: {
+        appmod._llm_chat = lambda *a, **k: {
             "category_scores": {cat: 75 for cat in appmod._CATEGORY_WEIGHTS},
             "verdict": "Strong Match", "rationale": "x", "strengths": [], "concerns": "",
             "suggested_roles": [], "confidence": 80, "confidence_reason": "",
@@ -504,7 +504,7 @@ def test_authenticity_flags_fabricated_resume_when_a_second_check_also_fails():
         check("the measurable-achievements concern is surfaced in reasons_negative",
               any("measurable" in r.lower() for r in result["authenticity_reasons_negative"]))
     finally:
-        appmod._ollama_chat = real_ollama_chat
+        appmod._llm_chat = real_llm_chat
 
 
 def test_authenticity_stub_length_resume_not_penalized_for_missing_achievements():
@@ -516,9 +516,9 @@ def test_authenticity_stub_length_resume_not_penalized_for_missing_achievements(
     resume = {"title": "x", "skills": "Python", "experience": "Engineer.", "projects": ""}
     jd = {"title": "y", "skills": "Python"}
 
-    real_ollama_chat = appmod._ollama_chat
+    real_llm_chat = appmod._llm_chat
     try:
-        appmod._ollama_chat = lambda *a, **k: {
+        appmod._llm_chat = lambda *a, **k: {
             "category_scores": {cat: 75 for cat in appmod._CATEGORY_WEIGHTS},
             "verdict": "Strong Match", "rationale": "x", "strengths": [], "concerns": "",
             "suggested_roles": [], "confidence": 80, "confidence_reason": "",
@@ -529,7 +529,7 @@ def test_authenticity_stub_length_resume_not_penalized_for_missing_achievements(
         check("achievements_measurable is marked not-assessed, not failed",
               result["authenticity_rules"]["achievements_measurable"]["pass"] is None)
     finally:
-        appmod._ollama_chat = real_ollama_chat
+        appmod._llm_chat = real_llm_chat
 
 
 _JD_MIRROR_TEST_JD_TEXT = (
@@ -597,22 +597,22 @@ def test_jd_mirroring_risk_ignores_jds_with_too_little_distinctive_text():
 def test_jd_mirroring_flows_through_both_hybrid_match_paths():
     """jd_mirroring is pure string comparison, not LLM-derived — it must be
     present on BOTH the real AI-judged path and the heuristic fallback path
-    (Ollama unreachable), unlike evidence_depth which only the AI path can
+    (the LLM unreachable), unlike evidence_depth which only the AI path can
     provide."""
     jd = {"title": "y", "requirements": _JD_MIRROR_TEST_JD_TEXT, "skills": "", "responsibilities": "", "keywords": ""}
     verbatim_resume = {"title": "x", "summary": _JD_MIRROR_TEST_JD_TEXT, "skills": "", "experience": "", "projects": ""}
 
-    real_ollama_chat = appmod._ollama_chat
+    real_llm_chat = appmod._llm_chat
     try:
         # Fallback path: LLM unreachable.
-        appmod._ollama_chat = lambda *a, **k: (_ for _ in ()).throw(Exception("simulated Ollama down"))
+        appmod._llm_chat = lambda *a, **k: (_ for _ in ()).throw(Exception("simulated the LLM down"))
         fallback = appmod._hybrid_match(verbatim_resume, jd)
         check("fallback path is flagged is_ai_judged=False", fallback["is_ai_judged"] is False)
         check("jd_mirroring is still computed on the fallback path (no LLM needed)",
               fallback["jd_mirroring_label"] == "High JD-Text Overlap")
 
         # Success path: LLM available.
-        appmod._ollama_chat = lambda *a, **k: {
+        appmod._llm_chat = lambda *a, **k: {
             "category_scores": {cat: 70 for cat in appmod._CATEGORY_WEIGHTS},
             "verdict": "Good Match", "rationale": "x", "strengths": [], "concerns": "",
             "suggested_roles": [], "confidence": 80, "confidence_reason": "",
@@ -622,7 +622,7 @@ def test_jd_mirroring_flows_through_both_hybrid_match_paths():
         check("jd_mirroring is present on the success path too",
               success["jd_mirroring_label"] == "High JD-Text Overlap")
     finally:
-        appmod._ollama_chat = real_ollama_chat
+        appmod._llm_chat = real_llm_chat
 
 
 def test_cache_never_persists_fallback_and_self_heals_legacy_rows():
@@ -834,7 +834,7 @@ def main():
         test_weighted_category_sum_is_deterministic_and_matches_hand_calculation,
         test_title_excluded_from_ai_matching_and_cache_stays_valid_across_title_edits,
         test_incomplete_category_scores_rejected_not_silently_averaged,
-        test_ollama_down_leaves_authenticity_unassessed,
+        test_llm_down_leaves_authenticity_unassessed,
         test_missing_consistency_checks_flags_insufficient_signal,
         test_authenticity_likely_genuine_when_all_checks_pass,
         test_authenticity_soft_threshold,
